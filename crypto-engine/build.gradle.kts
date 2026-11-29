@@ -1,5 +1,6 @@
 plugins {
     id("com.android.library")
+    id("org.jetbrains.kotlinx.kover")
     id("org.jetbrains.kotlin.android")
 }
 
