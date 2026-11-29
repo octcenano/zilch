@@ -239,6 +239,10 @@ anti Chat Control 2.0) véase **[docs/CANALES-SIN-WIFI.md](docs/CANALES-SIN-WIFI
 
 F-Droid compila automáticamente desde el código fuente. Cada build es verificable.
 
+La receta de compilación (`metadata/com.zilch.app.yml`) y la metadata
+fastlane (`fastlane/metadata/android/`) ya están preparadas para el alta;
+el proceso paso a paso está documentado en **[docs/FDROID.md](docs/FDROID.md)**.
+
 ## INSTALACIÓN POR CONTAGIO
 
 Sin internet ni F-Droid, un usuario puede compartir Zilch directamente:
