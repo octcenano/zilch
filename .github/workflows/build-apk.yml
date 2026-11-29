@@ -27,8 +27,8 @@ jobs:
       - name: Permisos de ejecución para gradlew
         run: chmod +x gradlew
 
-      - name: Lint
-        run: ./gradlew :app-ui:lintDebug --no-daemon
+      - name: Lint (app-ui y ble-mesh)
+        run: ./gradlew :app-ui:lintDebug :ble-mesh:lintDebug --no-daemon
 
       - name: Compilar APK debug
         run: ./gradlew :app-ui:assembleDebug --no-daemon
@@ -36,10 +36,25 @@ jobs:
       - name: Compilar APK release (sin firmar)
         run: ./gradlew :app-ui:assembleRelease --no-daemon
 
-      - name: Ejecutar pruebas (unitarias y de seguridad)
-        run: ./gradlew :ble-mesh:testDebugUnitTest :mail-engine:test --no-daemon
+      - name: Pruebas de todos los módulos (unitarias + red team + estrés)
+        run: >
+          ./gradlew :ble-mesh:testDebugUnitTest :crypto-engine:test
+          :mail-engine:test --no-daemon
 
-      - name: Subir reporte de pruebas (si falla)
+      - name: Informes de cobertura (Kover)
+        run: >
+          ./gradlew :ble-mesh:koverXmlReport :ble-mesh:koverHtmlReport
+          :crypto-engine:koverXmlReport :crypto-engine:koverHtmlReport
+          --no-daemon
+
+      - name: Grafo de dependencias (auditoría manual de licencias/procedencia)
+        run: >
+          ./gradlew :app-ui:dependencies :ble-mesh:dependencies
+          :crypto-engine:dependencies :mail-engine:dependencies
+          --configuration releaseRuntimeClasspath > dependency-report.txt
+          --no-daemon || true
+
+      - name: Subir reporte de pruebas y cobertura (si falla)
         if: failure()
         uses: actions/upload-artifact@v4
         with:
@@ -62,3 +77,18 @@ jobs:
           name: zilch-release-apk-unsigned
           path: app-ui/build/outputs/apk/release/*.apk
           if-no-files-found: error
+
+      - name: Subir informes de cobertura
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-reports
+          path: |
+            **/build/reports/kover/**
+          if-no-files-found: ignore
+
+      - name: Subir informe de dependencias
+        uses: actions/upload-artifact@v4
+        with:
+          name: dependency-report
+          path: dependency-report.txt
+          if-no-files-found: ignore

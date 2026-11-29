@@ -252,4 +252,45 @@ Ejecutadas en sandbox (JDK 17, Android SDK, Gradle `--no-daemon`):
 
 ---
 
+## 12. ITERACIÓN F14–F11 (v0.5.0-alpha) — red mesh multihop, criptografía y transporte
+
+### Vulnerabilidades/bugs corregidos en esta iteración
+
+| # | Archivo | Gravedad | Causa | Consecuencia | Corrección | Prueba que lo demuestra |
+|---|---------|----------|-------|--------------|------------|-------------------------|
+| 1 | `MeshMessage.kt` (deserialize v2) | **CRÍTICA** | La firma Ed25519 se leía justo tras los flags, pero `serializeHeader()` la escribe al FINAL de la cabecera | Todo mensaje firmado fallaba al deserializarse (`MessageCorrupted`) | Parseo reordenado: campos fijos → firma (64 B) → payload | `SessionRatchetTest`: firma roundtrip + decremento de TTL |
+| 2 | `MeshRouter.kt` (drain→dedup) | ALTA | El nodo STORAGE marcaba como procesado el mensaje que almacenaba; al drenarlo localmente se autodescartaba como duplicado | Mensajes diferidos nunca entregados al reconectar el destinatario | `storeForOfflineRecipient` elimina la entrada de dedup (el mensaje no se procesó) | `MultiHopMeshTest`: nodo de almacenamiento guarda y entrega al volver |
+| 3 | `SessionRatchetTest` (anti-replay) | MEDIA | El caso "300 mensajes y luego el 0" es un ARRIBO TARDÍO legítimo (la clave sigue en el cache), no un replay | Test contradictorio con la semántica real | Test reescrito: recepción en orden 0..299 y luego replay del 0 → `IllegalStateException` (clave consumida y borrada) | `un mensaje demasiado antiguo se rechaza` |
+| 4 | `BleMeshEngine.relayMessageToPeers` | MEDIA | Firma `message` única impedía reenviar lotes drenados | Mensajes diferidos no retransmitidos | Sobrecarga `List<MeshMessage>` añadida | `activateSession` drena y retransmite lotes |
+| 5 | `TransportManager` (privacidad) | BAJA | El peso de privacidad no vencía a la ventaja de velocidad | `preferPrivacy` elegía medios expuestos | `preferPrivacy` ahora EXCLUYE los medios menos privados disponibles | `TransportManagerTest`: privacidad descarta wifi_lan |
+| 6 | `Reassembler` (tamaño) | BAJA | Total estimado con el primer fragmento visto | Reensamblado roto con último fragmento menor (desorden) | Total = suma real de fragmentos; límite por peor caso | `PacketProtocolTest`: desorden, duplicados, reanudación |
+
+### Añadido en esta iteración
+
+- **F14** Mesh multihop real: callback `onMessageForwarded` CONECTADO al motor, roles (NORMAL/RELAY/LOW_POWER/STORAGE/BRIDGE), presupuesto anti-tormenta (256/10 s), TTL 16, ACK E2E, bloqueo de nodos, entrega directa selectiva. `MultiHopMeshTest` (14 tests): cadenas 2/3/5/10, diamante, desaparición de nodo, reconexión, duplicados, tormenta acotada.
+- **F2** `SessionRatchet` (FS hacia el pasado, catch-up, replay) + `MessageSigner` (Ed25519 por mensaje, formato v2 con marcador 0x5A). Activado SOLO en pares QR v2; QR v1 sigue en clave estática (documentado).
+- **F5** Motor universal de transporte: `Transport`, `TransportProfiles` (estado real por medio), `PacketProtocol` (framing CRC32 + fragmentación + reanudación), `TransportManager` (selección determinista).
+- **F6** `FileTransferManager`: manifest + SHA-256 verificado, reanudación exacta, límites anti-abuso.
+- **F8** `GroupCrypto`: sender-keys, wrap ECDH, AAD de contexto, revocación por rotación.
+- **F11** Kover 0.8.3 en ble-mesh y crypto-engine (0.7.6 no instrumentaba tests Android).
+
+### Cobertura medida (Kover, línea base v0.5.0-alpha)
+
+- ble-mesh: LINE 53,7 % · BRANCH 38,3 %
+- crypto-engine: LINE 21,6 % · BRANCH 13,7 % (clases Android-contexto sin cubrir en JVM)
+
+### Resultados de pruebas (esta iteración, sandbox)
+
+- `:ble-mesh:testDebugUnitTest` — **140 tests, 0 fallos** ✅
+- `:crypto-engine:test` — **88 tests, 0 fallos** ✅ (incl. GroupCryptoTest 12)
+- `:mail-engine:test` — **38 tests, 0 fallos** ✅
+
+### ESTADO HONESTO — lo que sigue PENDIENTE
+
+- Las pruebas multihop son **SIMULACIONES JVM de la lógica de enrutamiento**; sin pruebas en dispositivos Android físicos la mesh NO se considera terminada.
+- `TransportManager`/`PacketProtocol`/`FileTransferManager`/`GroupCrypto` están **implementados y probados a nivel lógico pero NO wireados a la malla BLE ni a la UI**.
+- Sin compilación instrumentada en hardware; sin pruebas de consumo de batería.
+
+---
+
 *Documento vivo: se actualizará con cada fase completada.*

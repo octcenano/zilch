@@ -59,7 +59,11 @@ Mensaje → Cifrado AES-256-GCM → Dividido en chunks BLE
 - **Pruebas de estrés poblacionales** — pipeline, sesiones y router validados a escala de 9.999.591.500 nodos (workflow nocturno)
 - **Identidad efímera** con auto-regeneración (Ed25519)
 - **ECDH X25519 (RFC 7748)** — claves de sesión derivadas de un secreto Diffie-Hellman real, no de claves públicas; clave pública X25519 firmada en el QR v2
-- **SessionKeyRatchet** — Double Ratchet simplificado, **experimental, NO conectado al flujo de mensajes** (forward secrecy por mensaje pendiente de handshake; ver [auditoría](docs/AUDITORIA-2026-11.md))
+- **SessionRatchet + firma Ed25519 por mensaje** — ratchet simétrico con borrado de claves usadas, catch-up ante mensajes desordenados y rechazo de replays; firma de origen Ed25519 que sobrevive al enrutamiento multihop (activado en pares QR v2)
+- **Red mesh multihop real** — TTL 16, deduplicación atómica, presupuesto anti-tormenta, roles de nodo (relay/bajo consumo/almacenamiento/puente), entrega directa selectiva y ACK de entrega E2E; lógica validada por simulación (capa física BLE pendiente de pruebas en dispositivos reales)
+- **Motor universal de transporte** — TransportManager con selección determinista (velocidad/energía/privacidad/tamaño) y PacketProtocol común independiente del medio (CRC32, fragmentación, reensamblado desordenado, reanudación)
+- **Transferencia de archivos reanudable** — manifest + SHA-256 verificado al completar, chunks reenviables individualmente, límites anti-abuso
+- **Grupos cifrados (GroupCrypto)** — modelo sender-keys: clave de grupo distribuida por ECDH X25519 par-a-par, AES-256-GCM con AAD de contexto, rotación como revocación
 - **Llamadas de voz BLE** — AudioRecord → AES-GCM → BLE GATT → AudioTrack
 - **Kill Switch forense** — destruye identidad, contactos y base de datos
 - **Verificación de identidad** — QR + fingerprint verbal (anti-MITM)
@@ -75,13 +79,13 @@ Mensaje → Cifrado AES-256-GCM → Dividido en chunks BLE
 - **Modo OLED oscuro** — ahorro de batería y privacidad visual
 - **Interfaz estilo WhatsApp** — lista de chats, búsqueda, FAB, bottom nav
 
-### En desarrollo
+### En desarrollo / pendientes
 
-- LoRa/Meshtastic para alcance de kilómetros
-- Li-Fi óptico (linterna ↔ cámara) y NFC para intercambio sin radio
+- Wireado de TransportManager a la UI y a los medios físicos (Wi-Fi Direct, NFC, USB OTG, LoRa/Meshtastic, Li-Fi óptico)
+- Pruebas de mesh multihop en dispositivos Android FÍSICOS (la malla no se considera terminada sin ellas)
+- Integración de FileTransferManager y GroupCrypto en la malla y la UI
+- Opus en llamadas + pruebas instrumentadas en dispositivo real
 - Reloj offline (GPS + consenso P2P)
-- Grupos cifrados
-- Compartir archivos cifrados
 
 ## MÓDULOS
 
@@ -95,9 +99,14 @@ Mensaje → Cifrado AES-256-GCM → Dividido en chunks BLE
 
 ### ble-mesh
 - Servidor y cliente GATT para comunicación BLE
-- Mesh router con retransmisión automática de mensajes
-- SessionKeyRatchet — Double Ratchet simplificado (experimental, no conectado aún)
+- Mesh router MULTIHOP con TTL, dedup atómico, presupuesto anti-tormenta, roles de nodo, ACK de entrega y lista de bloqueo
+- SessionRatchet — ratchet simétrico con forward secrecy hacia el pasado y catch-up (pares QR v2)
+- MessageSigner — firma Ed25519 por mensaje (formato de trama v2)
 - ECDH X25519 para claves de sesión (QR v2 con campo firmado "xk")
+- PacketProtocol — framing común a todos los transportes (CRC32, fragmentación, reanudación)
+- TransportManager — selección automática de transporte por velocidad/energía/privacidad
+- FileTransferManager — archivos reanudables con verificación SHA-256
+- UltrasonicModem — canal FSK 18–19 kHz (experimental, funcional)
 - BleVoiceCall — llamadas de voz encriptadas por BLE
 - Store-and-Forward — colas de mensajes con TTL y Bloom Filters
 - Proof-of-Work — anti-DDoS en paquetes mesh
@@ -336,16 +345,25 @@ zilch/
 - Parsers endurecidos contra entrada hostil (sin OOM)
 - Suite red team y pruebas de estrés poblacionales en CI
 
-### v0.4.0-alpha (actual)
+### v0.4.0-alpha
 - ECDH X25519 real en claves de sesión (corrige derivación solo-pública explotable vía GATT PeerInfo)
 - QR protocolo v2 con clave X25519 firmada (campo "xk")
 - Auditoría integral documentada ([docs/AUDITORIA-2026-11.md](docs/AUDITORIA-2026-11.md))
 
+### v0.5.0-alpha (actual)
+- Red mesh multihop real: roles adaptativos, anti-tormenta, ACK E2E, nodo de almacenamiento
+- SessionRatchet (forward secrecy hacia el pasado) + firma Ed25519 por mensaje
+- Motor universal de transporte: TransportManager + PacketProtocol común
+- FileTransferManager reanudable (SHA-256 verificado)
+- GroupCrypto — grupos cifrados sender-keys con revocación por rotación
+- Kover 0.8.3: cobertura medida en CI (ble-mesh 53.7% líneas, crypto-engine 21.6%)
+- 266 pruebas unitarias/simuladas en verde; pruebas en dispositivos físicos PENDIENTES
+
 ### Próximas fases
-- Handshake + ratchet real (forward secrecy por mensaje) y firma Ed25519 por mensaje
-- Transport Manager unificado (Wi-Fi Direct, NFC, USB OTG, LoRa) con PacketProtocol común
-- Transferencias de archivos reanudables y grupos cifrados
-- Opus en llamadas + pruebas instrumentadas en dispositivo real
+- Wireado del TransportManager a la malla y la UI (Wi-Fi Direct, NFC, USB OTG, LoRa)
+- Integración de FileTransferManager y GroupCrypto en la malla
+- Pruebas instrumentadas de mesh multihop en dispositivos físicos
+- Opus en llamadas
 
 ### v0.2.0-beta
 - Store-and-Forward completo con Bloom Filters
