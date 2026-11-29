@@ -58,7 +58,8 @@ Mensaje → Cifrado AES-256-GCM → Dividido en chunks BLE
 - **Suite red team** — pruebas adversariales automatizadas (bit-flipping, fuzzing, MITM, replay, cabeceras maliciosas)
 - **Pruebas de estrés poblacionales** — pipeline, sesiones y router validados a escala de 9.999.591.500 nodos (workflow nocturno)
 - **Identidad efímera** con auto-regeneración (Ed25519)
-- **Double Ratchet simplificado** — forward secrecy por mensaje (SessionKeyRatchet)
+- **ECDH X25519 (RFC 7748)** — claves de sesión derivadas de un secreto Diffie-Hellman real, no de claves públicas; clave pública X25519 firmada en el QR v2
+- **SessionKeyRatchet** — Double Ratchet simplificado, **experimental, NO conectado al flujo de mensajes** (forward secrecy por mensaje pendiente de handshake; ver [auditoría](docs/AUDITORIA-2026-11.md))
 - **Llamadas de voz BLE** — AudioRecord → AES-GCM → BLE GATT → AudioTrack
 - **Kill Switch forense** — destruye identidad, contactos y base de datos
 - **Verificación de identidad** — QR + fingerprint verbal (anti-MITM)
@@ -95,7 +96,8 @@ Mensaje → Cifrado AES-256-GCM → Dividido en chunks BLE
 ### ble-mesh
 - Servidor y cliente GATT para comunicación BLE
 - Mesh router con retransmisión automática de mensajes
-- SessionKeyRatchet — Double Ratchet simplificado con forward secrecy
+- SessionKeyRatchet — Double Ratchet simplificado (experimental, no conectado aún)
+- ECDH X25519 para claves de sesión (QR v2 con campo firmado "xk")
 - BleVoiceCall — llamadas de voz encriptadas por BLE
 - Store-and-Forward — colas de mensajes con TTL y Bloom Filters
 - Proof-of-Work — anti-DDoS en paquetes mesh
@@ -130,10 +132,13 @@ Mensaje → Cifrado AES-256-GCM → Dividido en chunks BLE
 
 ## SEGURIDAD
 
+Estado completo, vulnerabilidades corregidas y pendientes: **[docs/AUDITORIA-2026-11.md](docs/AUDITORIA-2026-11.md)**
+
 ### Principios
 
 1. **Zero Knowledge** — Los datos viajan cifrados en memoria, nunca tocan el disco sin cifrar
-2. **Forward Secrecy** — Cada mensaje usa una clave diferente (Double Ratchet)
+2. **Confidencialidad ECDH** — Las claves de sesión nacen de un secreto Diffie-Hellman X25519 que nunca viaja por el aire
+3. **Forward Secrecy** — Objetivo (Fase 2 del roadmap); SessionKeyRatchet existe pero aún no está conectado
 3. **Defense in Depth** — Kill Switch + interceptor + health check + verificación de IP
 4. **Memory Sanitization** — Claves y buffers sensibles se limpian tras uso
 5. **Identity Rotation** — Identidades efímeras con auto-regeneración
@@ -143,11 +148,11 @@ Mensaje → Cifrado AES-256-GCM → Dividido en chunks BLE
 - **Man-in-the-Middle** → Verificación por QR + fingerprint verbal
 - **DNS Leak** → Resolución DNS vía proxy SOCKS5
 - **IP Leak** → Kill Switch + health check proactivo
-- **Replay Attack** → Contadores de nonce en SessionKeyRatchet
+- **Replay Attack** → Dedup por ChunkKey en el router + TTL; ratchet anti-replay experimental
 - **Inyección de cabeceras SMTP/IMAP** → Saneado de Subject y quoting de argumentos
 - **Credenciales en disco** → Contraseñas como CharArray en memoria con wipe()
 - **Cleartext email** → TLS obligatorio; se aborta si el servidor no ofrece STARTTLS
-- **Key Compromise** → Forward secrecy (Double Ratchet)
+- **Key Compromise** → SessionKeyRatchet (experimental); rotación de identidad manual hoy
 - **DDoS P2P** → Proof-of-Work en cabeceras mesh
 - **RAM Dump** → Memory sanitization con Arrays.fill
 - **Forensic Analysis** → Botón de pánico con wipe + corrupt DB + exitProcess
@@ -316,7 +321,7 @@ zilch/
 
 ## ROADMAP
 
-### v0.1.0-alpha (actual)
+### v0.1.0-alpha
 - Identidad Ed25519 efímera
 - Mensajería BLE cifrada end-to-end
 - QR para intercambio de identidades
@@ -325,11 +330,22 @@ zilch/
 - Onboarding con permisos
 - Llamadas de voz BLE
 
-### v0.3.0-alpha (actual)
+### v0.3.0-alpha
 - Canal ultrasónico FSK sin radio
 - keyId autenticado en el AAD de GCM
 - Parsers endurecidos contra entrada hostil (sin OOM)
 - Suite red team y pruebas de estrés poblacionales en CI
+
+### v0.4.0-alpha (actual)
+- ECDH X25519 real en claves de sesión (corrige derivación solo-pública explotable vía GATT PeerInfo)
+- QR protocolo v2 con clave X25519 firmada (campo "xk")
+- Auditoría integral documentada ([docs/AUDITORIA-2026-11.md](docs/AUDITORIA-2026-11.md))
+
+### Próximas fases
+- Handshake + ratchet real (forward secrecy por mensaje) y firma Ed25519 por mensaje
+- Transport Manager unificado (Wi-Fi Direct, NFC, USB OTG, LoRa) con PacketProtocol común
+- Transferencias de archivos reanudables y grupos cifrados
+- Opus en llamadas + pruebas instrumentadas en dispositivo real
 
 ### v0.2.0-beta
 - Store-and-Forward completo con Bloom Filters

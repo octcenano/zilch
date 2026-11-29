@@ -184,8 +184,12 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             delay(600L) // Esperar a que CryptoEngine genere la identidad
             try {
                 val nodeId = cryptoEngine.getCurrentNodeId()
-                val publicKeyBytes = cryptoEngine.identityManager.currentIdentity.publicKeyBytes
-                bleEngine.start(viewModelScope, nodeId, publicKeyBytes)
+                val identity = cryptoEngine.identityManager.currentIdentity
+                bleEngine.start(
+                    viewModelScope, nodeId,
+                    identity.publicKeyBytes,
+                    identity.x25519PrivateKeyBytes
+                )
 
                 // Observar peers descubiertos
                 launch {
@@ -413,7 +417,8 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                     peerNodeId = contact.nodeId,
                     fingerprint = contact.fingerprint,
                     publicKeyBytes = contact.publicKeyBytes,
-                    temporaryAddress = contact.addresses.firstOrNull() ?: ""
+                    temporaryAddress = contact.addresses.firstOrNull() ?: "",
+                    x25519PublicKeyBytes = contact.x25519PublicKeyBytes
                 )
                 _peers.value = bleEngine.peers.value.values.toList()
                 Log.i("HomeViewModel", "Contacto añadido: ${contact.fingerprint}")

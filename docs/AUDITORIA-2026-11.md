@@ -1,0 +1,255 @@
+# AUDITORÍA INTEGRAL — ZILCH (noviembre 2026)
+
+**Equipo simulado:** arquitectura Android, redes P2P, criptografía aplicada, BLE, Kotlin, seguridad.
+**Rama auditada:** `main` y `vibe/offline-ble-apk-82525c` (PR #6).
+**Método:** inspección de código, ejecución real de tests y builds en sandbox, análisis de workflows. Nada de lo indicado como «verificado» se basa en simulaciones no etiquetadas.
+
+---
+
+## 1. ESTADO ACTUAL
+
+### 1.1 Repositorio
+
+| Rama | Estado |
+|---|---|
+| `main` | Base; sin builds de CI propios históricos al inicio de la auditoría. |
+| `vibe/offline-ble-apk-82525c` | PR #6 (draft) — concentra todo el trabajo reciente: BLE funcional, criptografía, ultrasonidos, workflows, hardening. CI verde (Build APK ✅, Red team ✅). |
+| `autoimprove/2026-08-20-tests` (PR #5) | Abierta, sin fusionar. No tocada. |
+| `docs/improvements` (PR #2) | Documentación. Abierta, sin fusionar. |
+| `release/v0.1.1` (PR #1) | Abierta, obsoleta. No fusionar sin revisión. |
+
+**Ningún PR se ha fusionado automáticamente.** La fusión de #6 queda a criterio del propietario tras esta auditoría.
+
+### 1.2 Módulos (92 archivos Kotlin)
+
+| Módulo | Rol | Dependencias |
+|---|---|---|
+| `crypto-engine` | Identidad Ed25519, AES-256-GCM, QR firmado, contactos, SQLCipher | BouncyCastle |
+| `ble-mesh` | GATT server/client, router mesh, cifrado de sesión, chunking, ultrasonidos, llamadas | BouncyCastle (copia local, independiente por diseño) |
+| `anonsurf-engine` | Tor/SOCKS5, DNS por SOCKS5 | — |
+| `mail-engine` | IMAP/SMTP sobre Tor con TLS | JavaMail |
+| `app-ui` | Compose UI, ViewModels, onboarding | Todos los anteriores |
+
+**Nota de arquitectura:** `ble-mesh` se compila sin depender de `crypto-engine` (duplicando `X25519Ecdh`). Es deliberado: permite testing independiente y futuro uso fuera de Android, pero implica **duplicación de código criptográfico** que debe vigilarse (ver P-07).
+
+### 1.3 Workflows
+
+| Workflow | Disparador | Qué hace | Estado |
+|---|---|---|---|
+| `build-apk.yml` | push (todas las ramas) + PR + manual | Tests de los 3 módulos con tests, lint, APK debug + release unsigned, artefactos descargables | ✅ Verde |
+| `red-team.yml` | push + PR + semanal | Suite adversarial (ble-mesh, crypto-engine, mail-engine) + resumen en Step Summary | ✅ Verde |
+| `stress-test.yml` | Nocturno 03:00 UTC + manual | Modo completo `ZILCH_STRESS_FULL=1` (200k–1M identidades, 500k mensajes) o rápido | ✅ Verde |
+
+---
+
+## 2. MATRIZ HONESTA DE FUNCIONALIDADES
+
+| Funcionalidad | Estado real | Evidencia / límite |
+|---|---|---|
+| Mensajería cifrada BLE P2P | **Implementada** (lógica verificada por tests) | Requiere 2 dispositivos físicos para validación E2E definitiva |
+| Red mesh con retransmisión | **Implementada** | Tests unitarios del router; no probada con >2 nodos físicos |
+| ECDH X25519 en sesiones | **Implementada (esta auditoría)** | RFC 7748, QR v2, tests en crypto-engine y ble-mesh |
+| Cifrado AES-256-GCM autenticado | **Implementada** | AAD vinculante, keyId en AAD, bounds-checks anti-DoS |
+| Identidad efímera Ed25519 | **Implementada** | QR firmado, fingerprint verbal |
+| Canal ultrasónico FSK | **Implementada (experimental)** | 11 tests de roundtrip; 100 bps; requiere hardware real para validar SNR |
+| Llamadas de voz BLE | **Parcial** | Pipeline AudioRecord→GCM→GATT→AudioTrack existe; **no validado E2E con hardware real** (ver §6) |
+| Double Ratchet (forward secrecy) | **Experimental, NO conectada** | `SessionKeyRatchet` existe pero no se instancia en el flujo de mensajes. README corregido en esta auditoría |
+| Kill switch forense | **Parcial** | Borra identidad/contactos/BD; no garantiza borrado físico de flash (ver §8) |
+| Correo por Tor (IMAP/SMTP) | **Implementada (requiere credenciales reales)** | TLS obligatorio, SOCKS5; pruebas con servidores reales pendientes en CI |
+| Bandeja .onion | **Experimental** | Requiere servidor onion propio del usuario |
+| Instalación por contagio (APK share) | **Implementada** | Servidor HTTP local; requiere WiFi/interfaz local entre dispositivos |
+| Store-and-Forward | **Implementada** | Colas con TTL + Bloom filters; entrega diferida verificada por tests |
+| Proof-of-Work anti-DDoS | **Implementada** | Tests de dificultad y validación |
+| SQLCipher en memoria | **Implementada** | Passphrase derivada de la seed (ver P-09) |
+| Anonsurf (Tor) | **Implementada (depende de binario Tor en dispositivo)** | Ver §7 |
+| Wi-Fi Direct / NFC / Li-Fi / USB OTG / LoRa | **Pendiente** | Documentado en `docs/CANALES-SIN-WIFI.md`; sin código aún |
+| Grupos cifrados | **Pendiente** | — |
+| Compartir archivos cifrados | **Pendiente** | El chunking actual está diseñado para mensajes, no para ficheros |
+| Mensajes temporales / edición / reacciones | **Pendiente** | — |
+| Modo global (Internet/Tor P2P) | **Pendiente** | Sin infraestructura de relays; honesto: no existe hoy |
+
+---
+
+## 3. PROBLEMAS PRIORIZADOS
+
+Formato: **P-XX · gravedad · archivo · causa · consecuencia · solución · prueba**.
+
+### P-01 · CRÍTICO · `ble-mesh/encryption/MeshEncryptor.kt` + `BleMeshEngine.kt`
+- **Causa:** las claves de sesión se derivaban solo de claves **públicas** (`HKDF(pubA ‖ pubB)`). Además, la característica GATT `PeerInfo` difunde `nodeId + clave pública Ed25519` en claro a cualquier dispositivo que conecte (`BleMeshEngine.kt:588`, `GattServerManager.start(peerInfoData)`).
+- **Consecuencia:** cualquier atacante cercano que lea el GATT puede derivar la misma clave de sesión que los dos legítimos extremos y **descifrar todo el tráfico BLE** sin romper AES. El cifrado era decorativo frente a un adversary-in-the-middle pasivo.
+- **Solución aplicada:** ECDH X25519 real (RFC 7748). Cada identidad deriva su clave X25519 de su seed Ed25519 (RFC 8032 §5.1.5 clamp de `SHA-512(seed)[0..31]`). La clave pública X25519 viaja en el **QR v2** (campo `"xk"`, incluido en la cadena firmada). La clave de sesión es `HKDF(X25519(privA, pubB), salt=SHA-256("zilch-ble-mesh-v2" ‖ edPubs ‖ nodeIds))`. Fallback legado solo si el contacto procede de un QR v1, con log de advertencia. La elección de ruta es simétrica (depende solo de los QR intercambiados), por lo que ambos extremos siempre coinciden.
+- **Prueba:** `X25519ExchangeTest` (6 tests: acuerdo simétrico, derivación determinista, clamp RFC, rechazo de tamaños) y `EcdhSessionTest` (4 tests: extremos con QR v2 derivan la misma clave; atacante con TODAS las claves públicas deriva la clave legada ≠ real y no descifra; manipulación de la `xk` pública cambia el acuerdo o lo anula).
+
+### P-02 · CRÍTICO · `MeshEncryptor.kt` (corregido en iteración anterior)
+- **Causa:** el `keyId` no estaba autenticado por GCM.
+- **Consecuencia:** un atacante podía alterar el keyId de 32/108 manipulaciones aceptadas por el receptor (test de bit-flipping).
+- **Solución aplicada:** keyId calculado antes de `doFinal` y vinculado vía `updateAAD`. **Prueba:** red team — 108/108 manipulaciones rechazadas.
+
+### P-03 · CRÍTICO · `MeshMessage.deserialize` y `MeshEncryptor.fromBytes` (corregido)
+- **Causa:** campos de longitud de atacante sin validar contra `buffer.remaining()`.
+- **Consecuencia:** OOM remoto (DoS) y desbordamiento de buffer.
+- **Solución aplicada:** `longitudValida()` y bounds-check en keyIdLength → `MessageCorrupted`. **Prueba:** red team (fuzz de cabeceras).
+
+### P-04 · ALTO · `UltrasonicModem.kt` (corregido)
+- **Causa:** avance de posición en muestras en lugar de ventanas de bits; CRC con endianness inconsistente.
+- **Consecuencia:** demodulación imposible de mensajes >1 chunk.
+- **Solución aplicada + prueba:** 11 tests de roundtrip, incluido multi-chunk y CRC.
+
+### P-05 · ALTO · `MeshRouter.kt` (corregido)
+- **Causa:** `purgeExpiredMessages()` en cada inserción con caché >256 → O(n²).
+- **Consecuencia:** con 150k mensajes, ~11·10⁹ operaciones; el TTL expiraba en CI antes de acabar el bucle (fallo de dedup: `expected:<0> but was:<1000>`).
+- **Solución aplicada:** purga rate-limitada (1 s, `AtomicLong.compareAndSet`). **Prueba:** dedup con 150k mensajes en 0,168 s.
+
+### P-06 · ALTO · Documentación (README)
+- **Causa:** README afirmaba «Double Ratchet — forward secrecy por mensaje» cuando `SessionKeyRatchet` nunca se instancia.
+- **Consecuencia:** promesa de seguridad falsa.
+- **Solución aplicada:** README corregido: marcado como experimental/no conectado; la forward secrecy real queda como objetivo de roadmap (handshake tipo Signal es el camino, no se puede «conectar» el ratchet a mitad de sesión sin riesgo de desincronización).
+
+### P-07 · MEDIO · Duplicación criptográfica entre módulos
+- **Causa:** `X25519Ecdh` (ble-mesh) y `X25519Exchange` (crypto-engine) implementan la misma primitiva porque ble-mesh es compilable de forma independiente.
+- **Consecuencia:** riesgo de divergencia futura.
+- **Solución propuesta:** test cruzado de vectores fijos (pendiente) o módulo común `crypto-common` (roadmap).
+
+### P-08 · MEDIO · Autenticidad de mensajes (firma Ed25519 en el tramo BLE)
+- **Causa:** `MeshMessage` documenta «Firma Ed25519 64 bytes» en cabecera pero el path BLE no firma mensajes individuales.
+- **Consecuencia:** la autenticidad recae solo en la posesión de la clave de sesión (mitigado por P-01 + QR firmado, pero un contacto comprometido podría suplantar a otro dentro de la sesión si la clave se filtra).
+- **Solución propuesta:** firmar el hash del payload con Ed25519 del emisor (cabecera ya tiene sitio) + verificación contra el contacto verificado. **Pendiente** (roadmap F2).
+
+### P-09 · MEDIO · `EncryptedStorage`
+- **Causa:** passphrase derivada de la seed y pasada como `String` (no borrable de RAM con garantías).
+- **Consecuencia:** menor; la passphrase puede quedar en el heap hasta GC.
+- **Solución propuesta:** `char[]` + borrado explícito, o derivar en sitio desde `ByteArray`. Documentado; sin prometer borrado físico de RAM (imposible en Android).
+
+### P-10 · MEDIO · Llamadas de voz sin validación E2E física
+- **Causa:** el pipeline de voz no puede validarse en JVM ni en emulador CI con garantías de audio real.
+- **Consecuencia:** riesgo de que la UI de llamada funcione pero el audio no.
+- **Solución propuesta:** tests instrumentados (`androidTest`) con AudioRecord/AudioTrack silenciosos + validación con 2 teléfonos físicos. Documentado como **parcial**, no como terminado.
+
+### P-11 · MEDIO · QR v2 sin test JVM posible
+- **Causa:** `org.json` es stub en unit tests Android (`isReturnDefaultValues = true`).
+- **Consecuencia:** el roundtrip JSON del QR v2 no se cubre en CI.
+- **Solución propuesta:** `androidTest` instrumentado (roadmap F1) o abstraer el parser JSON.
+
+### P-12 · BAJO · `anonsurf-engine` / verificación de fugas
+- **Causa:** la protección de fugas DNS está implementada (resolución por SOCKS5) pero no existe test automatizado de fuga (requiere red real).
+- **Solución propuesta:** test manual documentado + verificación futura en entorno controlado.
+
+### P-13 · BAJO · Cobertura de pruebas no medida
+- **Solución propuesta:** Kover o JaCoCo en CI (roadmap F11).
+
+---
+
+## 4. CRIPTOGRAFÍA — DECISIONES Y ESTADO
+
+### Decisiones documentadas (esta auditoría)
+
+1. **X25519 (RFC 7748)** vía BouncyCastle 1.78 (`org.bouncycastle.math.ec.rfc7748.X25519`). No se inventa criptografía propia.
+2. **Derivación de la clave X25519 desde la seed Ed25519** según la conversión estándar RFC 8032 (clamp de los primeros 32 bytes de SHA-512 de la seed). Permite que cada identidad tenga ambas claves sin cambiar el formato de identidad; la clave X25519 pública del par **viaja firmada en el QR v2** porque no puede derivarse de la Ed25519 pública.
+3. **Clave de sesión:** `HKDF-SHA256(ikm = X25519, salt = SHA-256("zilch-ble-mesh-v2" ‖ edPubA ‖ edPubB ‖ nodeIdA ‖ nodeIdB), info = "zilch-ble-message-encryption-v2")`. Vincula la sesión a ambas identidades (transcript básico) y a la versión del protocolo.
+4. **Fallback v1:** HKDF sobre claves públicas, solo con contactos QR v1, con advertencia explícita en log.
+5. **AAD:** `TYPE|senderNodeId|recipientNodeId` + keyId (P-02). Un mensaje reencaminado a otro destinatario no autentica.
+
+### Vulnerabilidades corregidas (resumen)
+
+| # | Vulnerabilidad | Estado | Test que la demuestra |
+|---|---|---|---|
+| 1 | Claves de sesión derivables por terceros (PeerInfo en claro) | ✅ Corregida (ECDH X25519) | `EcdhSessionTest` |
+| 2 | keyId sin autenticar GCM | ✅ Corregida | Red team bit-flipping |
+| 3 | OOM/buffer por longitudes maliciosas | ✅ Corregida | Red team fuzz |
+| 4 | AAD "text" vs "TEXT" (descifrado imposible) | ✅ Corregida (iteración previa) | Suite ble-mesh |
+| 5 | Metadatos de chunking no retirados en recepción | ✅ Corregida (iteración previa) | Suite ble-mesh |
+
+### Vulnerabilidades / debilidades pendientes
+
+| # | Debilidad | Riesgo | Plan |
+|---|---|---|---|
+| 1 | Sin forward secrecy por mensaje (ratchet no conectado) | Alto a medio plazo | Handshake + ratchet real (roadmap F2) |
+| 2 | Sin firma por mensaje en BLE | Medio | Ed25519 sobre hash del payload (F2) |
+| 3 | Rotación/revocación de identidades no especificada | Medio | Diseño de revocación por QR de revocación firmado (F8) |
+| 4 | Passphrase como String en EncryptedStorage | Bajo | char[]/ByteArray (F4) |
+
+---
+
+## 5. ARQUITECTURA OBJETIVO — TRANSPORT MANAGER
+
+Diseño propuesto (no implementado aún; se documenta para la Fase 5):
+
+```
+app-ui ──> MessageBus ──> TransportManager
+                              │  selección por puntuación:
+                              │  disponibilidad · distancia/calidad · velocidad ·
+                              │  energía · tamaño · compatibilidad · coste · privacidad
+              ┌───────────────┼────────────────┐
+        Transport(ble)   Transport(wifi-direct)  Transport(ultrasonic)  …
+              └── common PacketProtocol (framing + ACK + dedup + fragmentación
+                  + reanudación, independiente del medio)
+```
+
+- **`PacketProtocol` común:** cabecera única (version, msgId, fragId/fragCount, flags ACK, checksum). Ya existe en esencia (`MeshMessage` + `MessageChunker`); se generalizará.
+- **Detección de capacidades:** el TransportManager consulta lo que el dispositivo soporta realmente (BLE advertising, Wi-Fi Aware si existe, NFC, OTG) y degrada con gracia.
+- **ACK/dedup/reanudación:** ya presentes para BLE (Bloom filters, TTL, dedup por `ChunkKey`); se extienden al resto de transportes.
+- Regla honesta: **ninguna tecnología se anunciará como universal**; cada transporte declara sus requisitos.
+
+---
+
+## 6. LLAMADAS — VERIFICACIÓN HONESTA
+
+Lo que existe: `BleVoiceCall` con AudioRecord → AES-GCM → GATT → AudioTrack; señalización por mensajes mesh (llamada/aceptar/colgar).
+Lo que **no** se puede afirmar sin hardware: latencia real, pérdida de paquetes, reconexión de llamada, calidad de audio, comportamiento en pantalla apagada.
+Codec: PCM actual; **Opus pendiente** (mejor relación calidad/bitrate, ideal para BLE con MTU bajo).
+Estado declarado: **parcial/experimental**. Próximo paso: instrumented tests + prueba con 2 dispositivos físicos.
+
+## 7. CORREO Y TOR — AUDIT
+
+- **TLS:** obligatorio en IMAP/SMTP (`mail-engine`); sin fallback a texto claro.
+- **DNS:** resuelto por SOCKS5 de Tor cuando el modo Tor está activo (no por el DNS del sistema).
+- **Credenciales:** solo en memoria, nunca persistidas en claro.
+- **Límites honestos:** no se ha ejecutado una verificación de fuga contra red real en CI (requiere salida a Internet con Tor); el anonimato de Tor **no es absoluto** (análisis de tráfico, correlación temporal, comportamiento del usuario). El correo convencional usa servidores centralizados — no es P2P ni descentralizado, y así está documentado.
+
+## 8. PRIVACIDAD Y RESILIENCIA — NOTAS
+
+- **Kill switch:** borra identidad, contactos y BD en memoria. **No** promete borrado físico de flash (Wear leveling, copias del SO) — documentado así.
+- **Metadatos:** nodeId rotativo, sin contenido en claro en advertising; el GATT `PeerInfo` sigue difundiendo nodeId+clave pública (necesario para el emparejamiento v1; con QR v2 la sesión ya no depende de ello).
+- **Spam/abuso:** PoW activo en cabeceras mesh; límites de reensamblado (MAX_REASSEMBLY_BUFFERS) y TTL en colas.
+- **Batería:** advertising BLE con duty-cycle; pendiente perfilado real en dispositivo.
+- **Segundo plano:** sujeto a Doze/App Standby de Android; documentar guía de excepción de batería en onboarding (pendiente).
+
+## 9. CI/CD Y CALIDAD
+
+Actual: 3 workflows (build+APK en cada push/PR, red team, estrés nocturno). Lint de app-ui en el pipeline de build.
+Pendiente: cobertura (Kover), análisis estático adicional (detekt), auditoría de dependencias (dependency-check / dependabot ya activo vía PR #5), comprobación de documentación.
+
+## 10. ROADMAP REALISTA
+
+| Fase | Contenido | Estado |
+|---|---|---|
+| F0 | Auditoría y diagnóstico | ✅ Este documento |
+| F1 | Criptografía: ECDH X25519 + QR v2 | ✅ Esta iteración |
+| F2 | Handshake + ratchet real (forward secrecy), firma por mensaje | Pendiente |
+| F3 | Fiabilidad BLE: ACK E2E, reconexión, tests multi-nodo físicos | Parcial |
+| F4 | Persistencia (EncryptedStorage hardening, export cifrado) | Parcial |
+| F5 | Transport Manager + PacketProtocol común | Pendiente |
+| F6 | Transferencia de archivos reanudable | Pendiente |
+| F7 | Llamadas: Opus, instrumented tests, validación física | Parcial |
+| F8 | Grupos cifrados, rotación/revocación de identidad | Pendiente |
+| F9 | Modo global (relays/Tor P2P) — requiere decisiones de infraestructura | Pendiente |
+| F10 | UX: onboarding avanzado, accesibilidad, traducciones | Parcial |
+| F11 | CI: cobertura, detekt, auditoría de dependencias | Pendiente |
+
+---
+
+## 11. RESULTADOS DE PRUEBAS REALES (esta iteración)
+
+Ejecutadas en sandbox (JDK 17, Android SDK, Gradle `--no-daemon`):
+
+- `:crypto-engine:test` — incl. **X25519ExchangeTest** (6 tests) ✅
+- `:ble-mesh:testDebugUnitTest` — incl. **EcdhSessionTest** (4 tests) + red team + estrés + ultrasonidos ✅
+- `:mail-engine:test` ✅
+- `:app-ui:lintDebug` ✅
+- `:app-ui:assembleDebug` + `assembleRelease` → APKs generados ✅
+
+**Clasificación de pruebas:** todo lo anterior son **tests unitarios JVM y de build**. Las pruebas de integración multi-dispositivo, instrumentadas y de hardware real **no se han ejecutado** y se listan como pendientes en §10 — no se presentan simulaciones como pruebas físicas. Las pruebas de estrés validan lógica (router, pipeline, dedup) a gran escala en un solo proceso; **no demuestran** que la red soporte miles de millones de nodos físicos.
+
+---
+
+*Documento vivo: se actualizará con cada fase completada.*

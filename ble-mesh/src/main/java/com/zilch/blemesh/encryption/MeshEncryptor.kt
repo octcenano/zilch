@@ -171,6 +171,55 @@ object MeshEncryptor {
     }
 
     /**
+     * Deriva la clave de sesión con ECDH X25519 real (RFC 7748).
+     *
+     * DECISIÓN DE SEGURIDAD: este método reemplaza a deriveSharedKey()
+     * cuando la clave pública X25519 del peer está disponible (QR v2).
+     * El secreto parte de X25519(myX25519Private, peerX25519Public) —
+     * un atacante que conozca todas las claves públicas NO puede
+     * derivarlo (necesitaría una clave privada).
+     *
+     * La clave pública Ed25519 sigue participando en el salt para bindar la
+     * clave a la sesión verificada por QR.
+     *
+     * @param myX25519PrivateKey Clave privada X25519 local (32 bytes)
+     * @param peerX25519PublicKey Clave pública X25519 del peer (32 bytes, QR v2)
+     * @param senderPublicKeyBytes Clave pública Ed25519 del emisor
+     * @param receiverPublicKeyBytes Clave pública Ed25519 del receptor
+     * @param senderNodeId NodeId del emisor
+     * @param receiverNodeId NodeId del receptor
+     */
+    fun deriveSharedKeyEcdh(
+        myX25519PrivateKey: ByteArray,
+        peerX25519PublicKey: ByteArray,
+        senderPublicKeyBytes: ByteArray,
+        receiverPublicKeyBytes: ByteArray,
+        senderNodeId: String,
+        receiverNodeId: String
+    ): SecretKey {
+        val sharedSecret = X25519Ecdh.agreement(myX25519PrivateKey, peerX25519PublicKey)
+            ?: throw BleMeshException.EncryptionError(
+                "Acuerdo X25519 inválido (clave pública malformada o all-zero)"
+            )
+
+        val (firstPub, secondPub, firstId, secondId) = KeyOrdering.canonicalOrder(
+            senderPublicKeyBytes, receiverPublicKeyBytes,
+            senderNodeId, receiverNodeId
+        )
+
+        val salt = MessageDigest.getInstance("SHA-256").digest(
+            "zilch-ble-mesh-v2".toByteArray() +
+                firstPub + secondPub +
+                firstId.toByteArray() + secondId.toByteArray()
+        )
+
+        val prk = hmacSha256(salt, sharedSecret)
+        val keyMaterial = hkdfExpand(prk, "zilch-ble-message-encryption-v2".toByteArray(), 32)
+
+        return SecretKeySpec(keyMaterial, "AES")
+    }
+
+    /**
      * Cifra datos con AES-256-GCM.
      *
      * @param plaintext Datos a cifrar

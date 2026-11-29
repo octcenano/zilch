@@ -45,6 +45,9 @@ data class Contact(
     /** Clave pública en bytes (32 bytes) */
     val publicKeyBytes: ByteArray,
 
+    /** Clave pública X25519 del contacto (32 bytes) — QR v2, para ECDH */
+    val x25519PublicKeyBytes: ByteArray? = null,
+
     /** Dirección(es) temporal(es) conocida(s) del contacto */
     val addresses: MutableList<String> = mutableListOf(),
 

@@ -72,7 +72,7 @@ object CryptoConfig {
     // ════════════════════════════════════════════════════════════════
 
     /** Versión del protocolo QR. Para backward compatibility. */
-    const val QR_PROTOCOL_VERSION = 1
+    const val QR_PROTOCOL_VERSION = 2
 
     /**
      * Tamaño de imagen QR en píxeles.

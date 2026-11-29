@@ -137,6 +137,10 @@ class BleMeshEngine private constructor(private val context: Context) {
     @Volatile
     private var myPublicKeyBytes: ByteArray = ByteArray(0)
 
+    /** Clave privada X25519 local (derivada de la semilla de identidad) */
+    @Volatile
+    private var myX25519PrivateKeyBytes: ByteArray? = null
+
     private var engineScope: CoroutineScope? = null
 
     /** Estado de discovery */
@@ -179,9 +183,15 @@ class BleMeshEngine private constructor(private val context: Context) {
      * @param nodeId NodeId del nodo local (SHA-256 de su clave pública)
      * @param publicKeyBytes Clave pública Ed25519 del nodo local
      */
-    fun start(scope: CoroutineScope, nodeId: String, publicKeyBytes: ByteArray) {
+    fun start(
+        scope: CoroutineScope,
+        nodeId: String,
+        publicKeyBytes: ByteArray,
+        x25519PrivateKeyBytes: ByteArray? = null
+    ) {
         myNodeId = nodeId
         myPublicKeyBytes = publicKeyBytes
+        myX25519PrivateKeyBytes = x25519PrivateKeyBytes
 
         engineScope = CoroutineScope(scope.coroutineContext + SupervisorJob())
 
@@ -500,12 +510,14 @@ class BleMeshEngine private constructor(private val context: Context) {
         peerNodeId: String,
         fingerprint: String,
         publicKeyBytes: ByteArray,
-        temporaryAddress: String
+        temporaryAddress: String,
+        x25519PublicKeyBytes: ByteArray? = null
     ) {
         val peer = PeerNode(
             nodeId = peerNodeId,
             fingerprint = fingerprint,
             publicKeyBytes = publicKeyBytes,
+            x25519PublicKeyBytes = x25519PublicKeyBytes,
             bleAddress = temporaryAddress,
             temporaryAddress = temporaryAddress
         )
@@ -513,11 +525,23 @@ class BleMeshEngine private constructor(private val context: Context) {
         knownPeers[peerNodeId] = peer
         _peers.value = knownPeers.toMap()
 
-        // Derivar clave de cifrado compartida
-        val sharedKey = MeshEncryptor.deriveSharedKey(
-            myPublicKeyBytes, publicKeyBytes,
-            myNodeId, peerNodeId
-        )
+        // Derivar clave de cifrado compartida.
+        // Con X25519 del peer (QR v2) se usa ECDH real; sin él, la
+        // derivación legacy sobre claves públicas (ambos extremos
+        // eligen el mismo camino: depende solo de los QR intercambiados).
+        val sharedKey = if (x25519PublicKeyBytes != null && myX25519PrivateKeyBytes != null) {
+            MeshEncryptor.deriveSharedKeyEcdh(
+                myX25519PrivateKeyBytes!!, x25519PublicKeyBytes,
+                myPublicKeyBytes, publicKeyBytes,
+                myNodeId, peerNodeId
+            )
+        } else {
+            Log.w(TAG, "Contacto sin clave X25519 (QR v1) — derivación legacy sobre claves públicas")
+            MeshEncryptor.deriveSharedKey(
+                myPublicKeyBytes, publicKeyBytes,
+                myNodeId, peerNodeId
+            )
+        }
         sharedKeys[peerNodeId] = sharedKey
 
         Log.i(TAG, "Peer conocido añadido: $fingerprint")

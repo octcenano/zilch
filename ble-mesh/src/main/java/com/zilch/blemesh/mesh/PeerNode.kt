@@ -24,6 +24,9 @@ data class PeerNode(
     /** Clave pública Ed25519 del peer (32 bytes) */
     val publicKeyBytes: ByteArray,
 
+    /** Clave pública X25519 del peer (32 bytes, QR v2) — para ECDH */
+    val x25519PublicKeyBytes: ByteArray? = null,
+
     /** Dirección BLE del dispositivo (MAC address) */
     val bleAddress: String,
 

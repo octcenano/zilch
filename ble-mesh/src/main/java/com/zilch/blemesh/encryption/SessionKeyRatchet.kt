@@ -40,6 +40,12 @@ import javax.crypto.spec.SecretKeySpec
  *
  * No es un Double Ratchet completo (falta X3DH para el handshak inicial),
  * pero proporciona forward secrecy real entre sesiones BLE.
+ *
+ * ═══════════════════════ NOTA DE AUDITORÍA ═══════════════════════
+ * ESTADO: experimental. Esta clase NO está conectada al flujo real de
+ * mensajes (BleMeshEngine usa MeshEncryptor.deriveSharedKey* directo).
+ * No declare forward secrecy por mensaje hasta que se integre con un
+ * handshake que sincronice las generaciones de ambos extremos.
  */
 class SessionKeyRatchet(
     /** Clave pública local (32 bytes Ed25519) */
