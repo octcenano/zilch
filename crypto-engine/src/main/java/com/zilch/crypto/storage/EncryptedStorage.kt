@@ -536,6 +536,60 @@ object EncryptedStorage {
         )
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_chat_messages_peer ON chat_messages(peer_node_id)")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_chat_messages_timestamp ON chat_messages(timestamp_ms)")
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS groups (
+                group_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                admin_node_id TEXT NOT NULL,
+                group_key BLOB NOT NULL,
+                created_at_ms INTEGER NOT NULL
+            )
+        """
+        )
+    }
+
+    // ════ Grupos cifrados (claves de grupo) ════
+
+    /** Persiste la clave de grupo de un grupo (ya dentro de la DB cifrada) */
+    fun storeGroup(groupId: String, name: String, adminNodeId: String, groupKey: ByteArray) {
+        val db = database ?: throw IllegalStateException("DB no inicializada")
+        db.execSQL(
+            """INSERT OR REPLACE INTO groups
+               (group_id, name, admin_node_id, group_key, created_at_ms)
+               VALUES (?, ?, ?, ?, ?)""",
+            arrayOf(groupId, name, adminNodeId, groupKey, System.currentTimeMillis())
+        )
+    }
+
+    /** Grupos persistidos: (groupId, nombre, adminNodeId, clave) */
+    fun getAllGroups(): List<StoredGroup> {
+        val db = database ?: return emptyList()
+        val cursor = db.rawQuery(
+            "SELECT group_id, name, admin_node_id, group_key FROM groups",
+            null
+        )
+        return cursor.use {
+            val out = ArrayList<StoredGroup>()
+            while (it.moveToNext()) {
+                out.add(
+                    StoredGroup(
+                        groupId = it.getString(0),
+                        name = it.getString(1),
+                        adminNodeId = it.getString(2),
+                        groupKey = it.getBlob(3)
+                    )
+                )
+            }
+            out
+        }
+    }
+
+    /** Elimina un grupo persistido (claves incluidas) */
+    fun deleteGroup(groupId: String) {
+        val db = database ?: return
+        db.execSQL("DELETE FROM groups WHERE group_id = ?", arrayOf(groupId))
     }
 
     // ═══ Derivación de passphrase ══════════════════════════════════
@@ -587,5 +641,12 @@ object EncryptedStorage {
         val isFromLocal: Boolean,
         val timestampMs: Long,
         val status: String = "SENT"  // SENT, DELIVERED, READ
+    )
+
+    data class StoredGroup(
+        val groupId: String,
+        val name: String,
+        val adminNodeId: String,
+        val groupKey: ByteArray
     )
 }

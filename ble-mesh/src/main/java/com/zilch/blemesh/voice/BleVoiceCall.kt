@@ -61,7 +61,14 @@ class BleVoiceCall(
         private const val BUFFER_SIZE_SAMPLES = 160
         private const val GCM_NONCE_SIZE = 12
         private const val GCM_TAG_SIZE = 16
+
+        /** Marcadores de formato dentro del texto plano del chunk */
+        private const val FORMAT_PCM = 0x00
+        private const val FORMAT_ADPCM = 0x01
     }
+
+    /** Compresión ADPCM IMA 2:1 (chunk a chunk, estado reiniciado) */
+    private val codec = AdpcmCodec()
 
     enum class CallState {
         IDLE, CONNECTING, ACTIVE, ENDED, ERROR
@@ -142,7 +149,9 @@ class BleVoiceCall(
                     val read = audioRecord?.read(buffer, 0, BUFFER_SIZE_SAMPLES) ?: -1
                     if (read > 0 && !_isMuted.value) {
                         val pcmBytes = shortArrayToByteArray(buffer, read)
-                        val encrypted = encryptAudio(pcmBytes)
+                        codec.reset()
+                        val compressed = codec.encode(pcmBytes)
+                        val encrypted = encryptAudio(byteArrayOf(FORMAT_ADPCM.toByte()) + compressed)
                         onAudioChunkReady?.invoke(encrypted)
                     }
                 }
@@ -164,7 +173,13 @@ class BleVoiceCall(
         if (_state.value != CallState.ACTIVE) return
         scope.launch(Dispatchers.IO) {
             try {
-                val pcmBytes = decryptAudio(encryptedChunk)
+                val plain = decryptAudio(encryptedChunk)
+                val pcmBytes = if (plain.isNotEmpty() && plain[0].toInt() == FORMAT_ADPCM) {
+                    codec.reset()
+                    codec.decode(plain.copyOfRange(1, plain.size))
+                } else {
+                    plain
+                }
                 val shorts = byteArrayToShortArray(pcmBytes)
                 audioTrack?.write(shorts, 0, shorts.size)
             } catch (e: Exception) {

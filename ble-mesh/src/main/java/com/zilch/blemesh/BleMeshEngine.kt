@@ -782,6 +782,13 @@ class BleMeshEngine private constructor(private val context: Context) {
     /** Clave de grupo exportable para persistencia cifrada (SQLCipher) */
     fun exportGroupKey(groupId: String): ByteArray? = groupManager.exportGroupKey(groupId)
 
+    /** NodeId del admin de un grupo (validación de wraps al restaurar) */
+    fun groupAdminNodeId(groupId: String): String? = groupManager.group(groupId)?.adminNodeId
+
+    /** Restaura un grupo desde persistencia cifrada (clave + admin) */
+    fun importGroupKey(groupId: String, name: String, adminNodeId: String, key: ByteArray): Boolean =
+        groupManager.importGroupKey(groupId, name, adminNodeId, key)
+
     /** Cambia el rol adaptativo del nodo en la malla */
     fun setNodeRole(role: com.zilch.blemesh.mesh.NodeRole) {
         meshRouter?.setRole(role)

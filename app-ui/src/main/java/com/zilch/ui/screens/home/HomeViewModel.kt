@@ -132,6 +132,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
      */
     fun updateTorStatus(status: TorStatus) {
         _torStatus.value = status
+        refreshTransportSelection()
     }
 
     /**
@@ -197,6 +198,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                     bleEngine.peers.collect { peerMap ->
                         _peers.value = peerMap.values.toList()
                         _peerCount.value = peerMap.size
+                        refreshTransportSelection()
                         rebuildChatPreviews()
                     }
                 }
@@ -250,6 +252,54 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                 // Callback: mensaje de grupo cifrado (descifrado en el engine)
                 bleEngine.setOnGroupMessage { groupId, senderNodeId, senderFingerprint, text ->
                     addIncomingGroupMessage(groupId, senderNodeId, senderFingerprint, text)
+                }
+
+                // Callback: archivo recibido completo (SHA-256 verificado)
+                bleEngine.setOnFileReceived { senderNodeId, manifest, data ->
+                    try {
+                        val dir = java.io.File(getApplication<Application>().filesDir, "received")
+                        dir.mkdirs()
+                        val safeName = manifest.name.replace(Regex("[^A-Za-z0-9._-]"), "_")
+                        val out = java.io.File(dir, "${System.currentTimeMillis()}_$safeName")
+                        java.io.FileOutputStream(out).use { it.write(data) }
+                        registerReceivedFile(
+                            senderNodeId,
+                            SharedFile(
+                                id = manifest.fileId,
+                                fileName = manifest.name,
+                                fileSize = manifest.size,
+                                mimeType = "",
+                                filePath = out.absolutePath,
+                                isSent = false
+                            )
+                        )
+                    } catch (e: Exception) {
+                        Log.e("HomeViewModel", "Error guardando archivo recibido: ${e.message}")
+                    }
+                }
+
+                // Restaurar grupos persistidos (sobreviven reinicios)
+                try {
+                    EncryptedStorage.getAllGroups().forEach { stored ->
+                        if (stored.groupKey.isEmpty()) return@forEach
+                        if (!bleEngine.importGroupKey(stored.groupId, stored.name, stored.adminNodeId, stored.groupKey)) {
+                            Log.w("HomeViewModel", "Grupo ${stored.groupId} no restaurado")
+                            return@forEach
+                        }
+                        if (_groups.value.none { it.groupId == stored.groupId }) {
+                            _groups.value = _groups.value + GroupInfo(
+                                groupId = stored.groupId,
+                                name = stored.name,
+                                members = bleEngine.groupMembers(stored.groupId).toList(),
+                                createdAtMs = 0L
+                            )
+                        }
+                        if (!_groupMessages.value.containsKey(stored.groupId)) {
+                            _groupMessages.value = _groupMessages.value + (stored.groupId to emptyList())
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.e("HomeViewModel", "Error restaurando grupos: ${e.message}")
                 }
 
                 // Iniciar discovery automáticamente
@@ -485,6 +535,16 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 _groups.value = _groups.value + group
                 _groupMessages.value = _groupMessages.value + (groupId to emptyList())
+                try {
+                    EncryptedStorage.storeGroup(
+                        groupId = groupId,
+                        name = name,
+                        adminNodeId = _nodeId.value,
+                        groupKey = bleEngine.exportGroupKey(groupId) ?: ByteArray(0)
+                    )
+                } catch (e: Exception) {
+                    Log.e("HomeViewModel", "Error persistiendo grupo: ${e.message}")
+                }
                 Log.i("HomeViewModel", "Grupo cifrado creado: $name (${wraps.size}/${memberNodeIds.size} claves distribuidas)")
             } catch (e: Exception) {
                 Log.e("HomeViewModel", "Error creando grupo: ${e.message}")
@@ -503,6 +563,16 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                 members = bleEngine.groupMembers(groupId).toList(),
                 createdAtMs = System.currentTimeMillis()
             )
+            try {
+                EncryptedStorage.storeGroup(
+                    groupId = groupId,
+                    name = name,
+                    adminNodeId = bleEngine.groupAdminNodeId(groupId) ?: "",
+                    groupKey = bleEngine.exportGroupKey(groupId) ?: ByteArray(0)
+                )
+            } catch (e: Exception) {
+                Log.e("HomeViewModel", "Error persistiendo grupo entrante: ${e.message}")
+            }
         }
         if (!_groupMessages.value.containsKey(groupId)) {
             _groupMessages.value = _groupMessages.value + (groupId to emptyList())
@@ -599,15 +669,29 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * Envía un archivo a un peer vía BLE como Base64 chunks.
+     * Envía un archivo a un peer vía el FileTransferManager del engine:
+     * manifest + chunks FILE_* cifrados E2E (ratchet + firma), reanudable
+     * y verificado con SHA-256 en el receptor. Sin Base64 decorativo.
      */
     fun sendFileToPeer(peerNodeId: String, fileName: String, mimeType: String, fileBytes: ByteArray) {
         viewModelScope.launch {
             try {
-                val encoded = java.util.Base64.getEncoder().encodeToString(fileBytes)
-                bleEngine.sendMessage(peerNodeId, "[FILE:$fileName:$mimeType:${fileBytes.size}]$encoded")
+                val manifest = bleEngine.sendFile(peerNodeId, fileName, fileBytes)
+                registerSentFile(
+                    peerNodeId,
+                    SharedFile(
+                        id = manifest.fileId,
+                        fileName = fileName,
+                        fileSize = fileBytes.size.toLong(),
+                        mimeType = mimeType,
+                        filePath = "",
+                        isSent = true
+                    )
+                )
+                _statusMessage.value = "Archivo en transferencia: $fileName"
             } catch (e: Exception) {
                 Log.e("HomeViewModel", "Error enviando archivo: ${e.message}")
+                _statusMessage.value = "No se pudo enviar el archivo"
             }
         }
     }
@@ -671,5 +755,55 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             .sortedByDescending { it.lastMessageTimeMs }
 
         _chatPreviews.value = allChats
+    }
+
+    // ═══ TRANSPORTE ═══
+
+    /** Transporte elegido por el selector (id, vacío si ninguno sirve) */
+    private val _selectedTransport = MutableStateFlow("")
+    val selectedTransport: StateFlow<String> = _selectedTransport.asStateFlow()
+
+    /**
+     * Adaptador de decisión: no envía nada, solo declara capacidades y
+     * disponibilidad REAL del dispositivo para el TransportManager.
+     */
+    private class DecisionTransport(
+        override val id: String,
+        override val capabilities: com.zilch.blemesh.transport.TransportCapabilities,
+        private val disponible: Boolean
+    ) : com.zilch.blemesh.transport.Transport {
+        override fun isAvailable(): Boolean = disponible
+        override suspend fun send(frame: ByteArray, to: String?): Boolean = false
+    }
+
+    /**
+     * Recalcula el transporte ideal según el estado real: peers BLE
+     * alcanzables, estado de Tor y hardware disponible. Los medios sin
+     * wiring físico (Wi-Fi Direct, NFC, LoRa, ultrasonidos) se declaran
+     * NO disponibles: nunca se eligen sobre promesas.
+     */
+    fun refreshTransportSelection(
+        sizeBytes: Int = 512,
+        urgent: Boolean = false,
+        preferPrivacy: Boolean = false
+    ) {
+        try {
+            val caps = com.zilch.blemesh.transport.TransportProfiles
+            val bleUp = _peers.value.any { it.isReachable }
+            val torUp = _torStatus.value == TorStatus.ACTIVE
+            val transports = listOf(
+                DecisionTransport("ble", caps.BLE, bleUp),
+                DecisionTransport("internet_tor", caps.INTERNET_TOR, torUp),
+                DecisionTransport("qr", caps.QR, true)
+            )
+            val opciones = com.zilch.blemesh.transport.TransportManager.SelectionOptions(
+                urgent = urgent,
+                preferPrivacy = preferPrivacy
+            )
+            _selectedTransport.value = com.zilch.blemesh.transport.TransportManager(transports)
+                .selectTransport(sizeBytes, opciones)?.id ?: ""
+        } catch (e: Exception) {
+            Log.e("HomeViewModel", "Error seleccionando transporte: ${e.message}")
+        }
     }
 }
