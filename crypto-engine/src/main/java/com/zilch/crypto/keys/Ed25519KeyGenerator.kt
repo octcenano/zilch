@@ -191,10 +191,11 @@ object Ed25519KeyGenerator {
                 "Clave pública tiene ${publicKeyBytes.size} bytes, esperados $PUBLIC_KEY_SIZE"
             }
 
-            // Para la clave privada, extraer la semilla de 32 bytes
-            // del wrapper PKCS#8 ASN.1 si es necesario.
+            // Para la clave privada: BC devuelve la semilla cruda (32B) o
+            // el wrapper PKCS#8 (la semilla al final). Se normaliza a 64
+            // bytes: seed (32) + clave pública (32), el formato documentado.
             val rawPrivateEncoded = privateKeyParams.encoded
-            val privateKeyBytes = if (rawPrivateEncoded.size > PRIVATE_KEY_SIZE) {
+            val seedBytes = if (rawPrivateEncoded.size > PRIVATE_KEY_SIZE) {
                 rawPrivateEncoded.copyOfRange(
                     rawPrivateEncoded.size - SEED_SIZE,
                     rawPrivateEncoded.size
@@ -202,12 +203,35 @@ object Ed25519KeyGenerator {
             } else {
                 rawPrivateEncoded
             }
+            val privateKeyBytes = seedBytes + publicKeyBytes
 
-            // Usar la representación ASN.1 completa para JCE
-            val jcePublicKey = java.security.KeyFactory.getInstance("Ed25519")
-                .generatePublic(java.security.spec.X509EncodedKeySpec(rawPublicEncoded))
-            val jcePrivateKey = java.security.KeyFactory.getInstance("Ed25519")
-                .generatePrivate(java.security.spec.PKCS8EncodedKeySpec(rawPrivateEncoded))
+            // ═══ Representación ASN.1 completa para JCE ═══
+            // BC puede devolver bytes crudos (32B) para la pública y la
+            // semilla (32B) para la privada. El KeyFactory exige X.509
+            // SubjectPublicKeyInfo y PKCS#8, así que se envuelven de forma
+            // determinista. Se pasa la instancia de BC explícitamente:
+            // en Android el nombre "BC" ya está ocupado por el BC del
+            // sistema (sin Ed25519) y addProvider sería un no-op.
+            val spki = if (rawPublicEncoded.size == PUBLIC_KEY_SIZE) {
+                asn1Header + publicKeyBytes
+            } else {
+                rawPublicEncoded
+            }
+            val pkcs8Prefix = byteArrayOf(
+                0x30, 0x2E, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03,
+                0x2B, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20
+            )
+            val pkcs8 = if (seedBytes.size == SEED_SIZE) {
+                pkcs8Prefix + seedBytes
+            } else {
+                rawPrivateEncoded
+            }
+
+            val bcProvider = BouncyCastleProvider()
+            val jcePublicKey = java.security.KeyFactory.getInstance("Ed25519", bcProvider)
+                .generatePublic(java.security.spec.X509EncodedKeySpec(spki))
+            val jcePrivateKey = java.security.KeyFactory.getInstance("Ed25519", bcProvider)
+                .generatePrivate(java.security.spec.PKCS8EncodedKeySpec(pkcs8))
 
             Log.i(TAG, "Par de claves Ed25519 derivado de semilla")
 
@@ -246,7 +270,7 @@ object Ed25519KeyGenerator {
         return try {
             val signer = Signature.getInstance(
                 CryptoConfig.SIGNATURE_ALGORITHM,
-                BouncyCastleProvider.PROVIDER_NAME
+                BouncyCastleProvider()
             )
             signer.initSign(privateKey)
             signer.update(data)
@@ -272,7 +296,7 @@ object Ed25519KeyGenerator {
         return try {
             val verifier = Signature.getInstance(
                 CryptoConfig.SIGNATURE_ALGORITHM,
-                BouncyCastleProvider.PROVIDER_NAME
+                BouncyCastleProvider()
             )
             verifier.initVerify(publicKey)
             verifier.update(data)

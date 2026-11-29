@@ -187,7 +187,7 @@ APK generado en: `app-ui/build/outputs/apk/debug/app-ui-debug.apk`
 ./gradlew :ble-mesh:testDebugUnitTest :mail-engine:test --no-daemon
 ```
 
-El proyecto incluye 72 pruebas unitarias, entre ellas pruebas de seguridad:
+El proyecto incluye 105 pruebas unitarias (ble-mesh, crypto-engine y mail-engine), entre ellas pruebas de seguridad:
 cifrado AES-GCM (alteración, clave errónea, AAD), ratchet y anti-replay, fragmentación
 BLE (chunks perdidos/duplicados/desordenados), derivación de clave compartida simétrica,
 parseo SMTP/IMAP y anti-inyección de cabeceras en el correo.
@@ -198,7 +198,7 @@ El repositorio incluye un workflow (`.github/workflows/build-apk.yml`) que compi
 en cada push a `main`, en cada PR y manualmente (workflow_dispatch):
 
 - Genera `app-ui-debug.apk` y `app-ui-release-unsigned.apk`
-- Ejecuta las pruebas unitarias y de seguridad
+- Ejecuta lint, pruebas unitarias y de seguridad (en cualquier rama, no solo main)
 - Los publica como artifacts descargables en la pestaña **Actions** de cada ejecución
 
 Sin instalar nada, puedes descargar el último APK desde:

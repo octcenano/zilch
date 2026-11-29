@@ -135,7 +135,7 @@ object MeshEncryptor {
         // en crudo, A derivaría SHA(A||B) y B derivaría SHA(B||A): claves
         // distintas. Ordenando el par de forma determinista (comparación
         // lexicográfica) los dos lados obtienen idéntico IKM y salt.
-        val (firstPub, secondPub, firstId, secondId) = canonicalOrder(
+        val (firstPub, secondPub, firstId, secondId) = KeyOrdering.canonicalOrder(
             senderPublicKeyBytes, receiverPublicKeyBytes,
             senderNodeId, receiverNodeId
         )
@@ -260,31 +260,6 @@ object MeshEncryptor {
      * lexicográfica de la clave pública, para que ambos extremos usen
      * la misma concatenación.
      */
-    private fun canonicalOrder(
-        pubA: ByteArray, pubB: ByteArray,
-        idA: String, idB: String
-    ): Tuple {
-        return if (compareBytes(pubA, pubB) <= 0) Tuple(pubA, pubB, idA, idB)
-        else Tuple(pubB, pubA, idB, idA)
-    }
-
-    /** Comparación lexicográfica sin signo de dos arrays de bytes */
-    private fun compareBytes(a: ByteArray, b: ByteArray): Int {
-        val minSize = minOf(a.size, b.size)
-        for (i in 0 until minSize) {
-            val cmp = (a[i].toInt() and 0xFF) - (b[i].toInt() and 0xFF)
-            if (cmp != 0) return cmp
-        }
-        return a.size - b.size
-    }
-
-    /** Par ordenado de claves públicas e ids */
-    private data class Tuple(
-        val firstPub: ByteArray,
-        val secondPub: ByteArray,
-        val firstId: String,
-        val secondId: String
-    )
 
     private fun hmacSha256(key: ByteArray, data: ByteArray): ByteArray {
         val mac = Mac.getInstance(BleConfig.KDF_ALGORITHM)

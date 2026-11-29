@@ -20,9 +20,15 @@
     <uses-permission
         android:name="android.permission.ACCESS_FINE_LOCATION"
         android:maxSdkVersion="30" />
+    <uses-permission
+        android:name="android.permission.ACCESS_COARSE_LOCATION"
+        android:maxSdkVersion="30" />
 
     <!-- ═══ PERMISOS DE CÁMARA (para escaneo QR) ═══ -->
     <uses-permission android:name="android.permission.CAMERA" />
+
+    <!-- ═══ MICRÓFONO (para llamadas de voz BLE) ═══ -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
     <!-- ═══ PERMISOS DE NOTIFICACIONES LOCALES ═══ -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />

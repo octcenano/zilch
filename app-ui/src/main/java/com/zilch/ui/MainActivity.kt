@@ -169,8 +169,10 @@ fun ZilchNavGraph() {
 
             // ═══ CHATS (principal — estilo WhatsApp) ═══
             composable(Routes.CHATS) {
+                val pendingCount by homeViewModel.pendingMessageCount.collectAsState()
                 ChatListScreen(
                     chats = realChats,
+                    pendingMessageCount = pendingCount,
                     onChatClick = { nodeId ->
                         navController.navigate(Routes.nearbyChat(nodeId))
                     },
@@ -537,7 +539,14 @@ fun ZilchNavGraph() {
                         }
                     }
                     try {
-                        voiceCall.startCall()
+                        if (androidx.core.content.ContextCompat.checkSelfPermission(
+                                ctx, android.Manifest.permission.RECORD_AUDIO
+                            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                        ) {
+                            voiceCall.startCall()
+                        } else {
+                            Log.w("NavGraph", "Sin RECORD_AUDIO: llamada solo de recepción")
+                        }
                     } catch (e: Exception) {
                         Log.e("NavGraph", "Error starting call: ${e.message}")
                     }

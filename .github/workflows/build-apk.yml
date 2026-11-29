@@ -2,7 +2,7 @@ name: Build APK
 
 on:
   push:
-    branches: [ main ]
+    branches: [ "**" ]
   pull_request:
   workflow_dispatch:
 
@@ -27,6 +27,9 @@ jobs:
       - name: Permisos de ejecución para gradlew
         run: chmod +x gradlew
 
+      - name: Lint
+        run: ./gradlew :app-ui:lintDebug --no-daemon
+
       - name: Compilar APK debug
         run: ./gradlew :app-ui:assembleDebug --no-daemon
 
@@ -35,6 +38,16 @@ jobs:
 
       - name: Ejecutar pruebas (unitarias y de seguridad)
         run: ./gradlew :ble-mesh:testDebugUnitTest :mail-engine:test --no-daemon
+
+      - name: Subir reporte de pruebas (si falla)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports
+          path: |
+            **/build/reports/tests/**
+            **/build/test-results/**
+          if-no-files-found: ignore
 
       - name: Subir APK debug
         uses: actions/upload-artifact@v4

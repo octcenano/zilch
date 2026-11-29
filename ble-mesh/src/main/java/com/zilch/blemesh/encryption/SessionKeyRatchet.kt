@@ -86,6 +86,10 @@ class SessionKeyRatchet(
     @Volatile
     private var receiveNonceBase: ByteArray
 
+    /** Generación de sesión (se incrementa en cada ratchetSession) */
+    @Volatile
+    private var generation: Int = 0
+
     /** Nonces vistos (para detectar replay attacks) */
     private val seenNonces = mutableSetOf<String>()
 
@@ -253,62 +257,107 @@ class SessionKeyRatchet(
     // ═══ Derivación de claves ═══
 
     private fun deriveInitialKeyMaterial(): KeyMaterial {
-        // IKM = SHA-256(localPub || peerPub)
-        val ikm = MessageDigest.getInstance("SHA-256").digest(
-            localPublicKey + peerPublicKey
+        // ═══ Orden canónico ═══
+        // Ambos extremos deben derivar las MISMAS cadenas. Se canoniza el
+        // orden del par (clave pública, nodeId) y se derivan dos cadenas
+        // por rol: "chain-first" envía el nodo canónicamente primero y
+        // "chain-second" el segundo. Cada lado toma su cadena de envío
+        // según su posición en el orden canónico.
+        val (firstPub, secondPub, firstId, secondId) = KeyOrdering.canonicalOrder(
+            localPublicKey, peerPublicKey,
+            localNodeId, peerNodeId
         )
-        // Salt = SHA-256("zilch-session-v1" || localNodeId || peerNodeId)
+        val isLocalFirst = KeyOrdering.compareBytes(localPublicKey, peerPublicKey) <= 0
+
+        // IKM = SHA-256(pubKey_first || pubKey_second)
+        val ikm = MessageDigest.getInstance("SHA-256").digest(
+            firstPub + secondPub
+        )
+        // Salt = SHA-256("zilch-session-v1" || nodeId_first || nodeId_second)
         val salt = MessageDigest.getInstance("SHA-256").digest(
             "zilch-session-v1".toByteArray() +
-                    localNodeId.toByteArray() + peerNodeId.toByteArray()
+                    firstId.toByteArray() + secondId.toByteArray()
         )
 
         val prk = hmacSha256(salt, ikm)
         val rootKeyBytes = hkdfExpand(prk, "root".toByteArray(), KEY_SIZE)
-        val sendingKeyBytes = hkdfExpand(prk, "sending".toByteArray(), KEY_SIZE)
-        val receivingKeyBytes = hkdfExpand(prk, "receiving".toByteArray(), KEY_SIZE)
-        val sendNonce = hkdfExpand(prk, "send-nonce".toByteArray(), NONCE_SIZE)
-        val receiveNonce = hkdfExpand(prk, "recv-nonce".toByteArray(), NONCE_SIZE)
+        val chainFirstBytes = hkdfExpand(prk, "chain-first".toByteArray(), KEY_SIZE)
+        val chainSecondBytes = hkdfExpand(prk, "chain-second".toByteArray(), KEY_SIZE)
+        val nonceFirst = hkdfExpand(prk, "nonce-first".toByteArray(), NONCE_SIZE)
+        val nonceSecond = hkdfExpand(prk, "nonce-second".toByteArray(), NONCE_SIZE)
 
-        return KeyMaterial(
-            rootKey = SecretKeySpec(rootKeyBytes, "AES"),
-            sendingKey = SecretKeySpec(sendingKeyBytes, "AES"),
-            receivingKey = SecretKeySpec(receivingKeyBytes, "AES"),
-            sendNonceBase = sendNonce,
-            receiveNonceBase = receiveNonce
-        )
+        return if (isLocalFirst) {
+            KeyMaterial(
+                rootKey = SecretKeySpec(rootKeyBytes, "AES"),
+                sendingKey = SecretKeySpec(chainFirstBytes, "AES"),
+                receivingKey = SecretKeySpec(chainSecondBytes, "AES"),
+                sendNonceBase = nonceFirst,
+                receiveNonceBase = nonceSecond
+            )
+        } else {
+            KeyMaterial(
+                rootKey = SecretKeySpec(rootKeyBytes, "AES"),
+                sendingKey = SecretKeySpec(chainSecondBytes, "AES"),
+                receivingKey = SecretKeySpec(chainFirstBytes, "AES"),
+                sendNonceBase = nonceSecond,
+                receiveNonceBase = nonceFirst
+            )
+        }
     }
 
     private fun deriveNewKeyMaterial(): KeyMaterial {
-        // Renovar rootKey con SHA-256(rootKey)
+        // Renovación determinista por generación: ambos extremos deben
+        // llamar ratchetSession() el mismo número de veces para mantener
+        // las cadenas sincronizadas (el contador de generación NO usa
+        // contadores locales de envío/recepción, que difieren por lado).
+        generation++
         val newRoot = MessageDigest.getInstance("SHA-256").digest(
-            rootKey.encoded + sendCounter.toByteArray() + receiveCounter.toByteArray()
+            rootKey.encoded + "zilch-session-ratchet".toByteArray() + generation.toLong().toByteArray()
         )
         val newRootKey = SecretKeySpec(newRoot, "AES")
 
-        val prk = hmacSha256(newRoot, localPublicKey + peerPublicKey)
-        val sendingKeyBytes = hkdfExpand(prk, "sending-new".toByteArray(), KEY_SIZE)
-        val receivingKeyBytes = hkdfExpand(prk, "receiving-new".toByteArray(), KEY_SIZE)
-        val sendNonce = hkdfExpand(prk, "send-nonce-new".toByteArray(), NONCE_SIZE)
-        val receiveNonce = hkdfExpand(prk, "recv-nonce-new".toByteArray(), NONCE_SIZE)
-
-        return KeyMaterial(
-            rootKey = newRootKey,
-            sendingKey = SecretKeySpec(sendingKeyBytes, "AES"),
-            receivingKey = SecretKeySpec(receivingKeyBytes, "AES"),
-            sendNonceBase = sendNonce,
-            receiveNonceBase = receiveNonce
+        val (firstPub, secondPub, _, _) = KeyOrdering.canonicalOrder(
+            localPublicKey, peerPublicKey,
+            localNodeId, peerNodeId
         )
+        val isLocalFirst = KeyOrdering.compareBytes(localPublicKey, peerPublicKey) <= 0
+
+        val prk = hmacSha256(newRoot, firstPub + secondPub)
+        val chainFirstBytes = hkdfExpand(prk, "chain-first-new".toByteArray(), KEY_SIZE)
+        val chainSecondBytes = hkdfExpand(prk, "chain-second-new".toByteArray(), KEY_SIZE)
+        val nonceFirst = hkdfExpand(prk, "nonce-first-new".toByteArray(), NONCE_SIZE)
+        val nonceSecond = hkdfExpand(prk, "nonce-second-new".toByteArray(), NONCE_SIZE)
+
+        return if (isLocalFirst) {
+            KeyMaterial(
+                rootKey = newRootKey,
+                sendingKey = SecretKeySpec(chainFirstBytes, "AES"),
+                receivingKey = SecretKeySpec(chainSecondBytes, "AES"),
+                sendNonceBase = nonceFirst,
+                receiveNonceBase = nonceSecond
+            )
+        } else {
+            KeyMaterial(
+                rootKey = newRootKey,
+                sendingKey = SecretKeySpec(chainSecondBytes, "AES"),
+                receivingKey = SecretKeySpec(chainFirstBytes, "AES"),
+                sendNonceBase = nonceSecond,
+                receiveNonceBase = nonceFirst
+            )
+        }
     }
 
     private fun ratchetSendingKey() {
-        // Derivar nueva sendingKey = HKDF(sendingKey, "ratchet-send", 32)
-        val newKeyBytes = hkdfExpand(sendingKey.encoded, "ratchet-send".toByteArray(), KEY_SIZE)
+        // Mismo transform en ambas cadenas: la cadena de envío del emisor
+        // y la de recepción del receptor deben derivar idénticas claves.
+        // La cadena es distinta por dirección (chain-first/chain-second),
+        // así que usar la misma info no causa colisiones entre direcciones.
+        val newKeyBytes = hkdfExpand(sendingKey.encoded, "ratchet-chain".toByteArray(), KEY_SIZE)
         sendingKey = SecretKeySpec(newKeyBytes, "AES")
     }
 
     private fun ratchetReceivingKey() {
-        val newKeyBytes = hkdfExpand(receivingKey.encoded, "ratchet-recv".toByteArray(), KEY_SIZE)
+        val newKeyBytes = hkdfExpand(receivingKey.encoded, "ratchet-chain".toByteArray(), KEY_SIZE)
         receivingKey = SecretKeySpec(newKeyBytes, "AES")
     }
 

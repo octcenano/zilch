@@ -81,6 +81,12 @@ class BleMeshEngine private constructor(private val context: Context) {
         private const val PENDING_FLUSH_INTERVAL_MS = 10_000L
         private const val VOICE_CALL_KEY_LABEL = "zilch-voice-call-v1"
 
+        /** Máximo de mensajes a medio reensamblar simultáneamente */
+        private const val MAX_REASSEMBLY_BUFFERS = 64
+
+        /** Vida útil de un buffer de reensamblado incompleto */
+        private const val REASSEMBLY_TTL_MS = 60_000L
+
         @Volatile
         private var instance: BleMeshEngine? = null
 
@@ -113,6 +119,12 @@ class BleMeshEngine private constructor(private val context: Context) {
     private val knownPeers = ConcurrentHashMap<String, PeerNode>()
     private val _sessionMap = ConcurrentHashMap<String, NearbyChatSession>()
     private val sharedKeys = ConcurrentHashMap<String, SecretKey>()
+
+    /** Buffers de reensamblado de chunks: clave = (emisor, timestamp del mensaje) */
+    private val reassemblyBuffers = java.util.concurrent.ConcurrentHashMap<ChunkKey, java.util.TreeMap<Int, ByteArray>>()
+
+    /** Agrupa los chunks de un mismo mensaje original */
+    private data class ChunkKey(val senderNodeId: String, val timestamp: Long)
 
     @Volatile
     private var myNodeId: String = ""
@@ -273,25 +285,32 @@ class BleMeshEngine private constructor(private val context: Context) {
         withContext(Dispatchers.IO) {
             // ═══ 1. Cifrar el mensaje ═══
             val plaintext = text.toByteArray(Charsets.UTF_8)
-            val headerBytes = "text".toByteArray() // Header simplificado para AAD
+            // AAD: debe coincidir EXACTAMENTE con el receptor, que usa
+            // meshMessage.type.name del header parseado.
+            val headerBytes = MessageType.TEXT.name.toByteArray()
 
             val encrypted = MeshEncryptor.encrypt(plaintext, encryptionKey, headerBytes)
 
             // ═══ 2. Serializar ═══
             val serialized = encrypted.toBytes()
 
+            // ═══ 3. Fragmentar dejando sitio al header mesh dentro del MTU ═══
+            val headerLen = MeshMessage(
+                senderNodeId = myNodeId,
+                recipientNodeId = peerNodeId,
+                type = MessageType.TEXT,
+                encryptedPayload = null
+            ).serializeHeader().size
+            val chunkPayload = maxOf(40, peer.negotiatedMtu - 3 - headerLen)
+            val chunks = MessageChunker.chunk(serialized, chunkPayload + 3)
+
             val meshMessage = MeshMessage(
                 senderNodeId = myNodeId,
                 recipientNodeId = peerNodeId,
                 type = MessageType.TEXT,
-                totalChunks = 1,
+                totalChunks = chunks.size,
                 encryptedPayload = serialized
             )
-
-            // ═══ 3. Fragmentar dejando sitio al header mesh dentro del MTU ═══
-            val headerLen = meshMessage.serializeHeader().size
-            val chunkPayload = maxOf(40, peer.negotiatedMtu - 3 - headerLen)
-            val chunks = MessageChunker.chunk(serialized, chunkPayload + 3)
 
             Log.d(TAG, "Mensaje cifrado: ${plaintext.size}B → ${serialized.size}B → ${chunks.size} chunks")
 
@@ -344,6 +363,8 @@ class BleMeshEngine private constructor(private val context: Context) {
         }
         synchronized(queue) {
             for ((index, chunk) in chunks.withIndex()) {
+                // totalChunks del mensaje ORIGINAL (chunks puede venir
+                // truncado con drop() tras un fallo parcial de envío)
                 val chunkMsg = meshMessage.copy(
                     chunkIndex = startIndex + index,
                     totalChunks = meshMessage.totalChunks
@@ -704,11 +725,43 @@ class BleMeshEngine private constructor(private val context: Context) {
                     return@launch
                 }
 
-                // ═══ PASO 3: Descifrar y entregar ═══
+                // ═══ PASO 3: Reensamblar chunks, descifrar y entregar ═══
                 val encryptionKey = sharedKeys[peer.nodeId] ?: return@launch
 
-                val rawPayload = meshMessage.encryptedPayload ?: return@launch
-                val encryptedPayload = MeshEncryptor.EncryptedPayload.fromBytes(rawPayload)
+                val rawChunk = meshMessage.encryptedPayload ?: return@launch
+                if (rawChunk.size <= MessageChunker.CHUNK_OVERHEAD) {
+                    Log.w(TAG, "Chunk demasiado pequeño para contener metadatos")
+                    return@launch
+                }
+
+                // Cada chunk lleva [seqNum:1][totalChunks:1][reserved:1] por
+                // delante (MessageChunker). Con un solo chunk se elimina la
+                // cabecera de metadatos directamente; con varios se acumulan
+                // hasta completar el mensaje y se reensamblan en orden.
+                val chunkTotal = rawChunk[1].toInt() and 0xFF
+                val serialized: ByteArray = if (chunkTotal <= 1) {
+                    MessageChunker.reassemble(listOf(rawChunk))
+                } else {
+                    val key = ChunkKey(meshMessage.senderNodeId, meshMessage.timestamp)
+                    val buffer = reassemblyBuffers.getOrPut(key) { java.util.TreeMap() }
+                    if (reassemblyBuffers.size > MAX_REASSEMBLY_BUFFERS) {
+                        val now = System.currentTimeMillis()
+                        reassemblyBuffers.entries.removeIf { now - it.key.timestamp > REASSEMBLY_TTL_MS }
+                    }
+                    val seq = rawChunk[0].toInt() and 0xFF
+                    val assembled = synchronized(buffer) {
+                        buffer[seq] = rawChunk
+                        if (buffer.size < chunkTotal) null
+                        else {
+                            val ordered = ArrayList(buffer.values)
+                            reassemblyBuffers.remove(key)
+                            MessageChunker.reassemble(ordered)
+                        }
+                    }
+                    assembled ?: return@launch
+                }
+
+                val encryptedPayload = MeshEncryptor.EncryptedPayload.fromBytes(serialized)
                 val headerBytes = meshMessage.type.name.toByteArray(Charsets.UTF_8)
 
                 val plaintext = MeshEncryptor.decrypt(encryptedPayload, encryptionKey, headerBytes)
