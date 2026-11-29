@@ -86,6 +86,9 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     private val _sharedFiles = MutableStateFlow<Map<String, List<SharedFile>>>(emptyMap())
     val sharedFiles: StateFlow<Map<String, List<SharedFile>>> = _sharedFiles.asStateFlow()
 
+    /** Paquetes pendientes de entrega (store-and-forward) */
+    val pendingMessageCount: StateFlow<Int> get() = bleEngine.pendingCount
+
     init {
         // Iniciar el motor criptográfico con el scope del ViewModel
         // para que los temporizadores de regeneración de identidad
@@ -252,6 +255,38 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             bleEngine.startDiscovery()
         } catch (e: Exception) {
             Log.e("HomeViewModel", "Error starting discovery: ${e.message}")
+        }
+    }
+
+    /**
+     * Envía un chunk de audio cifrado a un peer durante una llamada de voz.
+     */
+    fun sendAudioChunk(peerNodeId: String, chunk: ByteArray) {
+        viewModelScope.launch {
+            try {
+                bleEngine.sendAudioChunk(peerNodeId, chunk)
+            } catch (e: Exception) {
+                Log.e("HomeViewModel", "Error enviando audio: ${e.message}")
+            }
+        }
+    }
+
+    /**
+     * Registra el listener de audio recibido por BLE (o null para desregistrar).
+     */
+    fun setOnAudioReceived(listener: ((String, ByteArray) -> Unit)?) {
+        bleEngine.setOnAudioReceived(listener)
+    }
+
+    /**
+     * Clave AES de la llamada de voz con un peer, derivada del secreto
+     * compartido. Ambos extremos obtienen la misma clave.
+     */
+    fun getVoiceCallKey(peerNodeId: String): javax.crypto.SecretKey? {
+        return try {
+            bleEngine.getVoiceCallKey(peerNodeId)
+        } catch (e: Exception) {
+            null
         }
     }
 

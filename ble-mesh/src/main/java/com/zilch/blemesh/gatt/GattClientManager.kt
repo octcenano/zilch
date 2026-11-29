@@ -90,8 +90,17 @@ class GattClientManager(private val context: Context) {
      * @return Deferred que se completa cuando la conexión está lista
      */
     fun connectToDevice(scanResult: ScanResult): Deferred<Boolean> {
+        return connectToDevice(scanResult.device)
+    }
+
+    /**
+     * Conecta a un dispositivo BLE conocido.
+     *
+     * @param device Dispositivo remoto
+     * @return Deferred que se completa cuando la conexión está lista
+     */
+    fun connectToDevice(device: BluetoothDevice): Deferred<Boolean> {
         return CoroutineScope(Dispatchers.IO + SupervisorJob()).async {
-            val device = scanResult.device
             val address = device.address
 
             // Verificar límite de conexiones

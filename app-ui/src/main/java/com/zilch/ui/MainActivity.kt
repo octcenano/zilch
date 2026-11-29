@@ -471,11 +471,14 @@ fun ZilchNavGraph() {
                 val peer = peers.find { it.nodeId == peerNodeId }
                 val peerFingerprint = peer?.fingerprint ?: peerNodeId.take(8)
 
-                // Generate a session key for the call
-                val callKey = remember {
-                    javax.crypto.KeyGenerator.getInstance("AES").apply {
-                        init(256)
-                    }.generateKey()
+                // Clave de la llamada: derivada del secreto compartido con el
+                // peer, de forma determinista, así ambos extremos cifran con
+                // la misma clave sin intercambiar material por el aire.
+                val callKey = remember(peerNodeId) {
+                    homeViewModel.getVoiceCallKey(peerNodeId)
+                        ?: javax.crypto.KeyGenerator.getInstance("AES").apply {
+                            init(256)
+                        }.generateKey()
                 }
 
                 val ctx = androidx.compose.ui.platform.LocalContext.current
@@ -495,10 +498,30 @@ fun ZilchNavGraph() {
                 val isSpeakerOn by voiceCall.isSpeakerOn.collectAsState()
 
                 LaunchedEffect(peerNodeId) {
+                    // Ruta de audio: micrófono → cifrado → BLE → altavoz remoto
+                    voiceCall.onAudioChunkReady = { chunk ->
+                        homeViewModel.sendAudioChunk(peerNodeId, chunk)
+                    }
+                    homeViewModel.setOnAudioReceived { senderNodeId, chunk ->
+                        if (senderNodeId == peerNodeId) {
+                            voiceCall.receiveAudioChunk(chunk)
+                        }
+                    }
                     try {
                         voiceCall.startCall()
                     } catch (e: Exception) {
                         Log.e("NavGraph", "Error starting call: ${e.message}")
+                    }
+                    // Mantener discovery activo para (re)conectar con el peer
+                    try {
+                        homeViewModel.startDiscovery()
+                    } catch (_: Exception) {
+                    }
+                }
+
+                DisposableEffect(peerNodeId) {
+                    onDispose {
+                        homeViewModel.setOnAudioReceived(null)
                     }
                 }
 

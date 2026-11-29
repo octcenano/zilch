@@ -234,5 +234,8 @@ enum class MessageType {
     PING,
 
     /** Pong de respuesta a ping */
-    PONG
+    PONG,
+
+    /** Chunk de audio cifrado de una llamada de voz */
+    AUDIO
 }

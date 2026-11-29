@@ -4,6 +4,7 @@ import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattService
 import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
 import android.bluetooth.le.ScanResult
 import android.content.Context
 import android.util.Log
@@ -76,6 +77,9 @@ class BleMeshEngine private constructor(private val context: Context) {
 
     companion object {
         private const val TAG = "BleMeshEngine"
+        private const val MAX_PENDING_PACKETS_PER_PEER = 256
+        private const val PENDING_FLUSH_INTERVAL_MS = 10_000L
+        private const val VOICE_CALL_KEY_LABEL = "zilch-voice-call-v1"
 
         @Volatile
         private var instance: BleMeshEngine? = null
@@ -135,6 +139,17 @@ class BleMeshEngine private constructor(private val context: Context) {
     private var onMessageReceived: ((NearbyChatSession, String) -> Unit)? = null
     private var onSessionCreated: ((NearbyChatSession) -> Unit)? = null
     private var onSessionClosed: ((NearbyChatSession) -> Unit)? = null
+    private var onAudioReceived: ((senderNodeId: String, encryptedChunk: ByteArray) -> Unit)? = null
+
+    /** Cola store-and-forward: nodeId → paquetes serializados pendientes de entrega */
+    private val pendingQueue = ConcurrentHashMap<String, MutableList<ByteArray>>()
+
+    /** Número de paquetes pendientes de entrega (store-and-forward) */
+    private val _pendingCount = MutableStateFlow(0)
+    val pendingCount: StateFlow<Int> = _pendingCount.asStateFlow()
+
+    /** Esperas de descubrimiento de servicios GATT: address → deferred */
+    private val serviceDiscoveryDeferreds = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
 
     // ════════════════════════════════════════════════════════════════
     //  API PÚBLICA — CICLO DE VIDA
@@ -167,6 +182,9 @@ class BleMeshEngine private constructor(private val context: Context) {
         // Configurar callbacks del GATT client
         setupGattClientCallbacks()
 
+        // Bucle periódico de entrega de la cola store-and-forward
+        startPendingFlushLoop()
+
         Log.i(TAG, "Motor BLE Mesh iniciado — nodeId: ${nodeId.take(16)}...")
     }
 
@@ -185,6 +203,8 @@ class BleMeshEngine private constructor(private val context: Context) {
         _sessionMap.values.forEach { it.close() }
         _sessionMap.clear()
         sharedKeys.clear()
+        pendingQueue.clear()
+        _pendingCount.value = 0
 
         _isDiscovering.value = false
         _peers.value = emptyMap()
@@ -247,13 +267,6 @@ class BleMeshEngine private constructor(private val context: Context) {
         val peer = knownPeers[peerNodeId]
             ?: throw BleMeshException.UnknownPeer(peerNodeId)
 
-        val session = _sessionMap[peerNodeId]
-            ?: throw BleMeshException.SessionNotFound(peerNodeId)
-
-        if (!session.isActive) {
-            throw BleMeshException.SessionNotFound("Sesión no activa")
-        }
-
         val encryptionKey = sharedKeys[peerNodeId]
             ?: throw BleMeshException.EncryptionError("Clave de sesión no disponible")
 
@@ -267,37 +280,184 @@ class BleMeshEngine private constructor(private val context: Context) {
             // ═══ 2. Serializar ═══
             val serialized = encrypted.toBytes()
 
-            // ═══ 3. Fragmentar para BLE ═══
-            val chunks = MessageChunker.chunk(serialized, peer.negotiatedMtu)
-
-            Log.d(TAG, "Mensaje cifrado: ${plaintext.size}B → ${serialized.size}B → ${chunks.size} chunks")
-
-            // ═══ 4. Crear mensaje mesh ═══
             val meshMessage = MeshMessage(
                 senderNodeId = myNodeId,
                 recipientNodeId = peerNodeId,
                 type = MessageType.TEXT,
-                totalChunks = chunks.size,
+                totalChunks = 1,
                 encryptedPayload = serialized
             )
 
-            // ═══ 5. Enviar cada chunk ═══
-            for ((index, chunk) in chunks.withIndex()) {
-                val chunkMsg = meshMessage.copy(chunkIndex = index)
-                val headerBytes2 = chunkMsg.serializeHeader()
+            // ═══ 3. Fragmentar dejando sitio al header mesh dentro del MTU ═══
+            val headerLen = meshMessage.serializeHeader().size
+            val chunkPayload = maxOf(40, peer.negotiatedMtu - 3 - headerLen)
+            val chunks = MessageChunker.chunk(serialized, chunkPayload + 3)
 
-                gattClient.writeCharacteristic(
+            Log.d(TAG, "Mensaje cifrado: ${plaintext.size}B → ${serialized.size}B → ${chunks.size} chunks")
+
+            val session = _sessionMap[peerNodeId]
+
+            // ═══ 4. Si el peer no está conectado → store-and-forward ═══
+            if (session == null || !session.isActive) {
+                queuePackets(peerNodeId, meshMessage, chunks)
+                Log.i(TAG, "Peer no conectado — mensaje en cola (${chunks.size} chunks)")
+                return@withContext
+            }
+
+            // ═══ 5. Enviar cada chunk ═══
+            var allSent = true
+            for ((index, chunk) in chunks.withIndex()) {
+                val chunkMsg = meshMessage.copy(chunkIndex = index, totalChunks = chunks.size)
+                val chunkHeader = chunkMsg.serializeHeader()
+
+                val sent = gattClient.writeCharacteristic(
                     peer.bleAddress,
                     BleConfig.MESSAGE_CHARACTERISTIC_UUID,
-                    headerBytes2 + chunk
+                    chunkHeader + chunk
                 )
+                if (!sent) {
+                    allSent = false
+                    queuePackets(peerNodeId, meshMessage, chunks.drop(index), index)
+                    break
+                }
             }
 
             // ═══ 6. Registrar en la sesión ═══
-            session.addMessage(text, isFromLocal = true)
-
-            Log.i(TAG, "Mensaje enviado a peer: ${peer.fingerprint}")
+            if (allSent) {
+                session.addMessage(text, isFromLocal = true)
+                Log.i(TAG, "Mensaje enviado a peer: ${peer.fingerprint}")
+            }
         }
+    }
+
+    /**
+     * Encola paquetes serializados para entrega posterior (store-and-forward).
+     */
+    private fun queuePackets(
+        peerNodeId: String,
+        meshMessage: MeshMessage,
+        chunks: List<ByteArray>,
+        startIndex: Int = 0
+    ) {
+        val queue = pendingQueue.getOrPut(peerNodeId) {
+            java.util.Collections.synchronizedList(mutableListOf<ByteArray>())
+        }
+        synchronized(queue) {
+            for ((index, chunk) in chunks.withIndex()) {
+                val chunkMsg = meshMessage.copy(
+                    chunkIndex = startIndex + index,
+                    totalChunks = meshMessage.totalChunks
+                )
+                queue.add(chunkMsg.serializeHeader() + chunk)
+            }
+            while (queue.size > MAX_PENDING_PACKETS_PER_PEER) {
+                queue.removeAt(0)
+            }
+        }
+        _pendingCount.value = pendingQueue.values.sumOf { it.size }
+    }
+
+    /**
+     * Intenta entregar la cola pendiente de un peer ya conectado.
+     */
+    private fun flushPending(peerNodeId: String) {
+        val peer = knownPeers[peerNodeId] ?: return
+        val session = _sessionMap[peerNodeId] ?: return
+        if (!session.isActive) return
+
+        val queue = pendingQueue[peerNodeId] ?: return
+        val toSend = synchronized(queue) { queue.toList() }
+        if (toSend.isEmpty()) return
+
+        val failed = mutableListOf<ByteArray>()
+        for (packet in toSend) {
+            val sent = gattClient.writeCharacteristic(
+                peer.bleAddress,
+                BleConfig.MESSAGE_CHARACTERISTIC_UUID,
+                packet
+            )
+            if (!sent) failed.add(packet)
+        }
+
+        synchronized(queue) {
+            queue.clear()
+            queue.addAll(failed)
+        }
+        if (failed.isEmpty()) {
+            pendingQueue.remove(peerNodeId, queue)
+        }
+        _pendingCount.value = pendingQueue.values.sumOf { it.size }
+
+        if (toSend.isNotEmpty() && failed.isEmpty()) {
+            Log.i(TAG, "Store-and-forward: ${toSend.size} paquetes entregados a ${peer.fingerprint}")
+        }
+    }
+
+    /**
+     * Bucle periódico que reintenta la entrega de colas pendientes.
+     */
+    private fun startPendingFlushLoop() {
+        engineScope?.launch {
+            while (isActive) {
+                delay(PENDING_FLUSH_INTERVAL_MS)
+                try {
+                    pendingQueue.keys.toList().forEach { flushPending(it) }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Error en flush de cola pendiente: ${e.message}")
+                }
+            }
+        }
+    }
+
+    /**
+     * Envía un chunk de audio cifrado al peer durante una llamada de voz.
+     * Usa el mismo canal GATT marcado como MessageType.AUDIO y va directo
+     * al receptor (sin router ni deduplicación, para minimizar latencia).
+     *
+     * @param peerNodeId NodeId del destinatario
+     * @param encryptedChunk Audio ya cifrado con la clave de llamada
+     * @throws BleMeshException si el peer es desconocido
+     */
+    suspend fun sendAudioChunk(peerNodeId: String, encryptedChunk: ByteArray) {
+        val peer = knownPeers[peerNodeId]
+            ?: throw BleMeshException.UnknownPeer(peerNodeId)
+
+        withContext(Dispatchers.IO) {
+            val meshMessage = MeshMessage(
+                senderNodeId = myNodeId,
+                recipientNodeId = peerNodeId,
+                type = MessageType.AUDIO,
+                encryptedPayload = encryptedChunk
+            )
+            gattClient.writeCharacteristic(
+                peer.bleAddress,
+                BleConfig.MESSAGE_CHARACTERISTIC_UUID,
+                meshMessage.serializeHeader() + encryptedChunk
+            )
+        }
+    }
+
+    /**
+     * Registra el listener de audio recibido por BLE.
+     * Pasar null para desregistrar.
+     */
+    fun setOnAudioReceived(listener: ((senderNodeId: String, encryptedChunk: ByteArray) -> Unit)?) {
+        onAudioReceived = listener
+    }
+
+    /**
+     * Clave AES-256 para cifrar llamadas de voz con un peer.
+     * Se deriva de forma determinista del secreto compartido con ese peer,
+     * así ambos extremos obtienen la misma clave sin intercambiar
+     * material sensible por el aire.
+     *
+     * @return Clave de llamada, o null si no hay secreto compartido con el peer
+     */
+    fun getVoiceCallKey(peerNodeId: String): SecretKey? {
+        val shared = sharedKeys[peerNodeId] ?: return null
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(VOICE_CALL_KEY_LABEL.toByteArray(Charsets.UTF_8) + shared.encoded)
+        return javax.crypto.spec.SecretKeySpec(digest, "AES")
     }
 
     /**
@@ -367,8 +527,10 @@ class BleMeshEngine private constructor(private val context: Context) {
         if (peer != null) {
             peer.rssi = rssi
             peer.markSeen()
-            // Conectar si no estamos conectados
-            if (peer.connectionState == PeerNode.ConnectionState.DISCOVERED) {
+            // Conectar si no estamos conectados (o reintentar tras desconexión)
+            if (peer.connectionState == PeerNode.ConnectionState.DISCOVERED ||
+                peer.connectionState == PeerNode.ConnectionState.DISCONNECTED
+            ) {
                 peer.connectionState = PeerNode.ConnectionState.CONNECTING
                 connectToPeer(peer)
             }
@@ -400,13 +562,50 @@ class BleMeshEngine private constructor(private val context: Context) {
 
                 Log.i(TAG, "Iniciando conexion BLE con peer")
 
-                // La conexión real se gestiona a través de GattClientManager callbacks
-                // onConnectionStateChanged → PeerNode.ConnectionState.CONNECTED
-                // onServicesDiscovered → discovery de servicios
-                // onMessageReceived → procesamiento de mensajes
+                val connected = try {
+                    gattClient.connectToDevice(device).await()
+                } catch (e: Exception) {
+                    Log.w(TAG, "Conexión BLE fallida: ${e.message}")
+                    false
+                }
+                if (!connected) {
+                    peer.connectionState = PeerNode.ConnectionState.DISCONNECTED
+                    _peers.value = knownPeers.toMap()
+                    return@launch
+                }
+                peer.markSeen()
 
+                // Descubrir servicios y esperar el callback GATT
+                val discovered = withTimeoutOrNull(BleConfig.CONNECTION_TIMEOUT_MS) {
+                    val deferred = CompletableDeferred<Boolean>()
+                    serviceDiscoveryDeferreds[peer.bleAddress] = deferred
+                    gattClient.discoverServices(peer.bleAddress)
+                    try {
+                        deferred.await()
+                    } finally {
+                        serviceDiscoveryDeferreds.remove(peer.bleAddress)
+                    }
+                } ?: false
+                if (!discovered) {
+                    Log.w(TAG, "Descubrimiento de servicios GATT fallido")
+                    gattClient.disconnect(peer.bleAddress)
+                    peer.connectionState = PeerNode.ConnectionState.DISCONNECTED
+                    _peers.value = knownPeers.toMap()
+                    return@launch
+                }
+
+                // Negociar MTU y habilitar notificaciones de mensajes
+                gattClient.requestMtu(peer.bleAddress, BleConfig.DESIRED_MTU)
+                peer.negotiatedMtu = BleConfig.DESIRED_MTU
+                gattClient.enableNotifications(peer.bleAddress, BleConfig.MESSAGE_CHARACTERISTIC_UUID)
+
+                // Sesión activa → peer alcanzable + flush de cola pendiente
+                activateSession(peer)
+
+                Log.i(TAG, "Conexión BLE establecida con ${peer.fingerprint}")
             } catch (e: Exception) {
                 peer.connectionState = PeerNode.ConnectionState.DISCONNECTED
+                _peers.value = knownPeers.toMap()
                 Log.e(TAG, "Error al conectar con peer: ${e.message}")
             }
         }
@@ -415,10 +614,20 @@ class BleMeshEngine private constructor(private val context: Context) {
     private fun setupGattServerCallbacks() {
         gattServer.onDeviceConnected = { device ->
             Log.d(TAG, "Dispositivo conectado como cliente")
+            val peer = knownPeers.values.find { it.bleAddress == device.address }
+            if (peer != null) {
+                activateSession(peer)
+            }
         }
 
         gattServer.onDeviceDisconnected = { device ->
             Log.d(TAG, "Dispositivo cliente desconectado")
+            val peer = knownPeers.values.find { it.bleAddress == device.address }
+            if (peer != null) {
+                peer.connectionState = PeerNode.ConnectionState.DISCONNECTED
+                closeSession(peer.nodeId)
+                _peers.value = knownPeers.toMap()
+            }
         }
 
         gattServer.onMessageReceived = { device, data ->
@@ -435,8 +644,23 @@ class BleMeshEngine private constructor(private val context: Context) {
             handleIncomingDataFromPeer(address, data)
         }
 
-        gattClient.onServicesDiscovered = { address, services ->
+        gattClient.onServicesDiscovered = { address, _ ->
             Log.d(TAG, "Servicios descubiertos del peer")
+            serviceDiscoveryDeferreds[address]?.complete(true)
+        }
+
+        gattClient.onConnectionStateChanged = { address, newState ->
+            val peer = knownPeers.values.find { it.bleAddress == address }
+            when (newState) {
+                BluetoothProfile.STATE_CONNECTED -> peer?.markSeen()
+                BluetoothProfile.STATE_DISCONNECTED -> {
+                    if (peer != null) {
+                        peer.connectionState = PeerNode.ConnectionState.DISCONNECTED
+                        closeSession(peer.nodeId)
+                        _peers.value = knownPeers.toMap()
+                    }
+                }
+            }
         }
     }
 
@@ -460,6 +684,18 @@ class BleMeshEngine private constructor(private val context: Context) {
                 }
                 val meshMessage = MeshMessage.deserialize(data)
 
+                // ═══ PASO 1.5: Audio de llamada de voz — entrega directa ═══
+                // Va cifrado con la clave de llamada (derivada del secreto
+                // compartido); no pasa por el router para minimizar latencia.
+                if (meshMessage.type == MessageType.AUDIO) {
+                    val payload = meshMessage.encryptedPayload
+                    if (payload != null) {
+                        peer.markSeen()
+                        onAudioReceived?.invoke(peer.nodeId, payload)
+                    }
+                    return@launch
+                }
+
                 // ═══ PASO 2: Router mesh — deduplicación + TTL + enrutamiento ═══
                 val router = meshRouter ?: return@launch
                 val processed = router.processReceivedMessage(meshMessage, knownPeers)
@@ -478,9 +714,9 @@ class BleMeshEngine private constructor(private val context: Context) {
                 val plaintext = MeshEncryptor.decrypt(encryptedPayload, encryptionKey, headerBytes)
                 val text = String(plaintext, Charsets.UTF_8)
 
-                // Entregar a la sesión
-                val session = _sessionMap[peer.nodeId]
-                if (session != null && session.isActive) {
+                // Entregar a la sesión (creándola si es el primer mensaje entrante)
+                val session = activateSession(peer)
+                if (session.isActive) {
                     session.addMessage(text, isFromLocal = false)
                     onMessageReceived?.invoke(session, text)
                 }
@@ -511,6 +747,22 @@ class BleMeshEngine private constructor(private val context: Context) {
         _sessionMap[peer.nodeId] = session
         _activeSessions.value = _sessionMap.values.toList()
         onSessionCreated?.invoke(session)
+        return session
+    }
+
+    /**
+     * Activa (o reactiva) la sesión con un peer conectado.
+     * Marca el peer como alcanzable y libera su cola store-and-forward.
+     */
+    private fun activateSession(peer: PeerNode): NearbyChatSession {
+        val session = _sessionMap[peer.nodeId] ?: createSession(peer)
+        if (!session.isActive) {
+            session.state = NearbyChatSession.SessionState.ACTIVE
+        }
+        peer.connectionState = PeerNode.ConnectionState.CONNECTED
+        peer.markSeen()
+        _peers.value = knownPeers.toMap()
+        flushPending(peer.nodeId)
         return session
     }
 

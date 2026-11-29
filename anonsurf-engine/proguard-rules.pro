@@ -43,3 +43,6 @@
 -keep class okhttp3.** { *; }
 -dontwarn okhttp3.**
 -dontwarn okio.**
+
+# Concatenación de strings de Kotlin con invokedynamic (JDK 9+)
+-dontwarn java.lang.invoke.StringConcatFactory

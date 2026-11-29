@@ -2,6 +2,7 @@
 
 > Comunicación cifrada offline. Sin servidores, sin vigilancia, sin rastro.
 
+[![Build APK](https://github.com/octcenano/zilch/actions/workflows/build-apk.yml/badge.svg)](https://github.com/octcenano/zilch/actions/workflows/build-apk.yml)
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![API](https://img.shields.io/badge/API-26%2B-blue)
 ![FOSS](https://img.shields.io/badge/FOSS-100%25-brightgreen)
@@ -167,6 +168,17 @@ export JAVA_HOME=/usr
 ```
 
 APK generado en: `app-ui/build/outputs/apk/debug/app-ui-debug.apk`
+
+### Compilación automática (GitHub Actions)
+
+El repositorio incluye un workflow (`.github/workflows/build-apk.yml`) que compila la app
+en cada push a `main`, en cada PR y manualmente (workflow_dispatch):
+
+- Genera `app-ui-debug.apk` y `app-ui-release-unsigned.apk`
+- Los publica como artifacts descargables en la pestaña **Actions** de cada ejecución
+
+Sin instalar nada, puedes descargar el último APK desde:
+`https://github.com/octcenano/zilch/actions/workflows/build-apk.yml`
 
 ### Compilaciones reproducibles
 
