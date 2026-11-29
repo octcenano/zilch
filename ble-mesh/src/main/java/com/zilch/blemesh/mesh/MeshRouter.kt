@@ -43,10 +43,22 @@ class MeshRouter(private val myNodeId: String) {
 
     companion object {
         private const val TAG = "MeshRouter"
+
+        /**
+         * Intervalo mínimo entre purgas del cache. Purgar en cada
+         * inserción (cuando el cache supera su tamaño objetivo) es O(n)
+         * por mensaje: con tráfico alto convierte el router en O(n²) y
+         * agota batería/CPU. Una purga por segundo basta para que el
+         * cache no crezca sin límite dentro de su ventana de TTL.
+         */
+        private const val PURGE_INTERVAL_MS = 1_000L
     }
 
     /** Cache de mensajes procesados (para deduplicación) */
     private val processedMessages = ConcurrentHashMap<String, Long>()
+
+    /** Última vez que se disparó una purga (rate-limit) */
+    private val lastPurgeMs = java.util.concurrent.atomic.AtomicLong(0L)
 
     /** Callback para mensajes destinados a este nodo */
     private var onMessageReceived: ((MeshMessage) -> Unit)? = null
@@ -107,9 +119,16 @@ class MeshRouter(private val myNodeId: String) {
             return false
         }
 
-        // Evitar que el cache crezca indefinidamente
+        // Evitar que el cache crezca indefinidamente — con rate-limit
+        // para no convertir cada inserción en un escaneo completo (O(n²))
         if (processedMessages.size > BleConfig.RECENT_MESSAGES_CACHE_SIZE) {
-            purgeExpiredMessages()
+            val now2 = System.currentTimeMillis()
+            val last = lastPurgeMs.get()
+            if (now2 - last > PURGE_INTERVAL_MS &&
+                lastPurgeMs.compareAndSet(last, now2)
+            ) {
+                purgeExpiredMessages()
+            }
         }
 
         // ═══ PASO 2: Verificar TTL ═══
