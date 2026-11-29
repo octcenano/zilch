@@ -101,8 +101,11 @@ object BleConfig {
      * TTL máximo de un mensaje en el mesh.
      * Cada hop decrementa el TTL. Cuando llega a 0, el mensaje
      * se descarta. Previene loops infinitos.
+     *
+     * 16 saltos permiten cadenas de hasta 17 nodos; el dedup por
+     * messageId y el presupuesto de relay contienen la inundación.
      */
-    const val MAX_MESH_TTL = 3
+    const val MAX_MESH_TTL = 16
 
     /**
      * Tamaño del buffer de mensajes recientes.

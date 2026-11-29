@@ -188,7 +188,8 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                 bleEngine.start(
                     viewModelScope, nodeId,
                     identity.publicKeyBytes,
-                    identity.x25519PrivateKeyBytes
+                    identity.x25519PrivateKeyBytes,
+                    identity.privateKeyBytes
                 )
 
                 // Observar peers descubiertos

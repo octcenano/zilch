@@ -81,7 +81,15 @@ object MeshEncryptor {
         val ciphertext: ByteArray,
         val iv: ByteArray,
         val tag: ByteArray,
-        val keyId: String
+        val keyId: String,
+        /**
+         * Contador del ratchet simétrico, o null si el payload usa la
+         * clave de sesión estática (contactos QR v1).
+         * El keyId de un mensaje ratheado es "R" + contador en hex:
+         * viaja en claro para que el receptor sepa qué clave derivar,
+         * y GCM lo binda en el AAD para que no pueda alterarse.
+         */
+        val counter: Long? = null
     ) {
         /** Serializa a bytes para transmisión: [iv][tag][keyId][ciphertext] */
         fun toBytes(): ByteArray {
@@ -92,6 +100,9 @@ object MeshEncryptor {
         }
 
         companion object {
+            /** Prefijo del keyId en mensajes con ratchet simétrico */
+            private const val RATCHET_PREFIX = "R"
+
             /** Deserializa desde bytes */
             fun fromBytes(data: ByteArray): EncryptedPayload {
                 if (data.size < BleConfig.GCM_NONCE_SIZE + BleConfig.GCM_TAG_SIZE + 1) {
@@ -115,7 +126,21 @@ object MeshEncryptor {
                 val ciphertextOffset = keyIdOffset + keyIdLength
                 val ciphertext = data.copyOfRange(ciphertextOffset, data.size)
 
-                return EncryptedPayload(ciphertext, iv, tag, keyId)
+                // keyId "Rxxxxxxxx" → mensaje ratheado: extraer contador.
+                // Un keyId legacy (16 hex) no empieza por 'R', así que no
+                // hay ambigüedad. Un "R" malformado lanza NumberFormatException
+                // envuelta como MessageCorrupted.
+                val counter: Long? = if (keyId.startsWith(RATCHET_PREFIX)) {
+                    try {
+                        java.lang.Long.parseLong(keyId.substring(1), 16)
+                    } catch (e: Exception) {
+                        throw BleMeshException.MessageCorrupted(
+                            "Contador de ratchet malformado en el keyId"
+                        )
+                    }
+                } else null
+
+                return EncryptedPayload(ciphertext, iv, tag, keyId, counter)
             }
         }
     }
@@ -230,7 +255,8 @@ object MeshEncryptor {
     fun encrypt(
         plaintext: ByteArray,
         key: SecretKey,
-        associatedData: ByteArray? = null
+        associatedData: ByteArray? = null,
+        ratchetCounter: Long? = null
     ): EncryptedPayload {
         return try {
             val iv = ByteArray(BleConfig.GCM_NONCE_SIZE)
@@ -242,10 +268,16 @@ object MeshEncryptor {
 
             // keyId derivado — debe calcularse ANTES de cifrar para poder
             // bindarlo en el AAD de GCM (impide que un atacante reescriba
-            // el identificador de clave sin invalidar el tag)
-            val keyId = MessageDigest.getInstance("SHA-256").digest(
-                key.encoded
-            ).take(8).joinToString("") { String.format("%02x", it) }
+            // el identificador de clave sin invalidar el tag).
+            // Con ratchet, el keyId ES el contador: identifica qué clave
+            // de la cadena derivar en el receptor, autenticado por GCM.
+            val keyId = if (ratchetCounter != null) {
+                String.format("R%08x", ratchetCounter)
+            } else {
+                MessageDigest.getInstance("SHA-256").digest(
+                    key.encoded
+                ).take(8).joinToString("") { String.format("%02x", it) }
+            }
 
             if (associatedData != null) {
                 cipher.updateAAD(associatedData)

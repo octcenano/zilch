@@ -53,8 +53,9 @@ class MeshMessageTest {
         val original = sample()
         val header = original.serializeHeader()
 
-        // Posición del byte de tipo: tras ids + timestamp + ttl
-        val typeOffset = 4 + original.messageId.length +
+        // Posición del byte de tipo: marcador v2 (2 bytes) + ids + timestamp + ttl
+        val typeOffset = 2 +
+                4 + original.messageId.length +
                 4 + original.senderNodeId.length +
                 4 + (original.recipientNodeId ?: "").length +
                 8 + 1
