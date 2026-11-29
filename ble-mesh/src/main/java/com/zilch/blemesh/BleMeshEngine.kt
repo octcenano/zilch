@@ -21,6 +21,7 @@ import com.zilch.blemesh.message.MessageChunker
 import com.zilch.blemesh.message.MessageType
 import com.zilch.blemesh.mesh.MeshRouter
 import com.zilch.blemesh.mesh.PeerNode
+import com.zilch.blemesh.transfer.FileTransferManager
 import com.zilch.blemesh.scanning.BleScanner
 import com.zilch.blemesh.session.NearbyChatSession
 import kotlinx.coroutines.*
@@ -115,6 +116,9 @@ class BleMeshEngine private constructor(private val context: Context) {
     private val gattServer = GattServerManager(context)
     private val gattClient = GattClientManager(context)
 
+    /** Transferencia de archivos reanudable (manifest + SHA-256) sobre la malla */
+    private val fileTransfer = FileTransferManager()
+
     // ── Estado ──────────────────────────────────────────────────────
 
     private var meshRouter: MeshRouter? = null
@@ -173,6 +177,9 @@ class BleMeshEngine private constructor(private val context: Context) {
 
     /** ACK de entrega final recibido: (messageId original, nodeId que confirmó) */
     private var onDeliveryAck: ((acknowledgedMessageId: String, fromNodeId: String) -> Unit)? = null
+
+    /** Archivo recibido completo y verificado: (emisor, manifest, bytes) */
+    private var onFileReceived: ((senderNodeId: String, manifest: FileTransferManager.Manifest, data: ByteArray) -> Unit)? = null
 
     /** Cola store-and-forward: nodeId → paquetes serializados pendientes de entrega */
     private val pendingQueue = ConcurrentHashMap<String, MutableList<ByteArray>>()
@@ -313,17 +320,72 @@ class BleMeshEngine private constructor(private val context: Context) {
         val peer = knownPeers[peerNodeId]
             ?: throw BleMeshException.UnknownPeer(peerNodeId)
 
+        val sent = sendEncryptedPayload(peer, peerNodeId, MessageType.TEXT, text.toByteArray(Charsets.UTF_8))
+        if (sent) {
+            _sessionMap[peerNodeId]?.addMessage(text, isFromLocal = true)
+            Log.i(TAG, "Mensaje enviado a peer: ${peer.fingerprint}")
+        } else {
+            Log.w(TAG, "Envío parcial — fragmentos en cola para ${peer.fingerprint}")
+        }
+    }
+
+    /**
+     * Envía un archivo a un peer: cifrado E2E, un mensaje FILE_MANIFEST
+     * con el manifest y un mensaje FILE_CHUNK por trozo. El receptor
+     * reensambla, verifica SHA-256 y entrega vía [setOnFileReceived].
+     *
+     * Los trozos perdidos (peer desconectado a mitad) quedan en la cola
+     * store-and-forward y se reintentan solos; la recepción es reanudable
+     * porque los chunks llevan fileId+índice y el receptor puede pedir
+     * solo los que falten ([missingFileChunks]).
+     *
+     * @return el manifest creado (fileId = primeros 8 bytes del SHA-256)
+     * @throws BleMeshException si el peer es desconocido o no hay clave
+     * @throws IllegalArgumentException si el archivo excede los límites
+     */
+    suspend fun sendFile(peerNodeId: String, name: String, data: ByteArray): FileTransferManager.Manifest {
+        val peer = knownPeers[peerNodeId]
+            ?: throw BleMeshException.UnknownPeer(peerNodeId)
+
+        val manifest = fileTransfer.createManifest(name, data)
+
+        withContext(Dispatchers.IO) {
+            sendEncryptedPayload(peer, peerNodeId, MessageType.FILE_MANIFEST, fileTransfer.manifestBytes(manifest))
+            for (index in 0 until manifest.chunkCount) {
+                sendEncryptedPayload(
+                    peer, peerNodeId, MessageType.FILE_CHUNK,
+                    fileTransfer.chunkBytes(manifest, data, index)
+                )
+            }
+            _sessionMap[peerNodeId]?.addMessage(
+                "\uD83D\uDCCE ${manifest.name} (${manifest.size} B)", isFromLocal = true
+            )
+        }
+        Log.i(TAG, "Archivo encolado/enviado a ${peer.fingerprint}: ${manifest.name} (${manifest.chunkCount} chunks)")
+        return manifest
+    }
+
+    /**
+     * Cifra y envía un payload E2E (texto, manifest o chunk de archivo)
+     * por el canal GATT, con store-and-forward si el peer no está
+     * conectado. Devuelve true si todos los fragmentos se enviaron o
+     * quedaron en cola.
+     */
+    private suspend fun sendEncryptedPayload(
+        peer: PeerNode,
+        peerNodeId: String,
+        type: MessageType,
+        plaintext: ByteArray
+    ): Boolean {
         val staticKey = sharedKeys[peerNodeId]
             ?: throw BleMeshException.EncryptionError("Clave de sesión no disponible")
 
-        withContext(Dispatchers.IO) {
-            // ═══ 1. Cifrar el mensaje ═══
-            val plaintext = text.toByteArray(Charsets.UTF_8)
+        return withContext(Dispatchers.IO) {
             // AAD: binda el ciphertext al tipo, emisor y destinatario del
             // header. Debe coincidir EXACTAMENTE con el receptor: impide que
             // un MITM reenvuelva el payload en otra cabecera (suplantación
             // de remitente o redirección a otro destinatario).
-            val headerBytes = payloadAad(MessageType.TEXT, myNodeId, peerNodeId)
+            val headerBytes = payloadAad(type, myNodeId, peerNodeId)
 
             // Con contacto QR v2 se usa ratchet simétrico: clave distinta
             // por mensaje, la anterior se borra (forward secrecy)
@@ -337,15 +399,13 @@ class BleMeshEngine private constructor(private val context: Context) {
                 plaintext, encryptionKey, headerBytes,
                 ratchetCounter = ratchetKey?.first
             )
-
-            // ═══ 2. Serializar ═══
             val serialized = encrypted.toBytes()
 
-            // ═══ 3. Fragmentar dejando sitio al header mesh dentro del MTU ═══
+            // Fragmentar dejando sitio al header mesh dentro del MTU
             val headerLen = MeshMessage(
                 senderNodeId = myNodeId,
                 recipientNodeId = peerNodeId,
-                type = MessageType.TEXT,
+                type = type,
                 encryptedPayload = null
             ).serializeHeader().size
             val chunkPayload = maxOf(40, peer.negotiatedMtu - 3 - headerLen)
@@ -354,7 +414,7 @@ class BleMeshEngine private constructor(private val context: Context) {
             val unsignedMessage = MeshMessage(
                 senderNodeId = myNodeId,
                 recipientNodeId = peerNodeId,
-                type = MessageType.TEXT,
+                type = type,
                 totalChunks = chunks.size,
                 encryptedPayload = serialized
             )
@@ -363,18 +423,15 @@ class BleMeshEngine private constructor(private val context: Context) {
                 ?.let { unsignedMessage.copy(signature = MessageSigner.sign(unsignedMessage.signatureInput(), it)) }
                 ?: unsignedMessage
 
-            Log.d(TAG, "Mensaje cifrado: ${plaintext.size}B → ${serialized.size}B → ${chunks.size} chunks")
-
             val session = _sessionMap[peerNodeId]
 
-            // ═══ 4. Si el peer no está conectado → store-and-forward ═══
+            // Si el peer no está conectado → store-and-forward
             if (session == null || !session.isActive) {
                 queuePackets(peerNodeId, meshMessage, chunks)
                 Log.i(TAG, "Peer no conectado — mensaje en cola (${chunks.size} chunks)")
-                return@withContext
+                return@withContext true
             }
 
-            // ═══ 5. Enviar cada chunk ═══
             var allSent = true
             for ((index, chunk) in chunks.withIndex()) {
                 val chunkMsg = meshMessage.copy(chunkIndex = index, totalChunks = chunks.size)
@@ -391,12 +448,7 @@ class BleMeshEngine private constructor(private val context: Context) {
                     break
                 }
             }
-
-            // ═══ 6. Registrar en la sesión ═══
-            if (allSent) {
-                session.addMessage(text, isFromLocal = true)
-                Log.i(TAG, "Mensaje enviado a peer: ${peer.fingerprint}")
-            }
+            allSent
         }
     }
 
@@ -605,6 +657,20 @@ class BleMeshEngine private constructor(private val context: Context) {
     fun setOnDeliveryAck(listener: ((acknowledgedMessageId: String, fromNodeId: String) -> Unit)?) {
         onDeliveryAck = listener
     }
+
+    /** Registra el listener de archivos recibidos completos (SHA-256 verificado) */
+    fun setOnFileReceived(
+        listener: ((senderNodeId: String, manifest: FileTransferManager.Manifest, data: ByteArray) -> Unit)?
+    ) {
+        onFileReceived = listener
+    }
+
+    /** Estado de la transferencia entrante de un archivo, si está en curso */
+    fun incomingFileManifest(fileId: String): FileTransferManager.Manifest? =
+        fileTransfer.manifestOf(fileId)
+
+    /** Chunks pendientes de una transferencia entrante (reanudación) */
+    fun missingFileChunks(fileId: String): List<Int>? = fileTransfer.missingChunks(fileId)
 
     /** Cambia el rol adaptativo del nodo en la malla */
     fun setNodeRole(role: com.zilch.blemesh.mesh.NodeRole) {
@@ -943,6 +1009,36 @@ class BleMeshEngine private constructor(private val context: Context) {
                 )
 
                 val plaintext = MeshEncryptor.decrypt(encryptedPayload, messageKey, headerBytes)
+
+                // ═══ PASO 4: Archivos — manifest y chunks van al gestor ═══
+                when (meshMessage.type) {
+                    MessageType.FILE_MANIFEST -> {
+                        val manifest = fileTransfer.onManifest(plaintext)
+                        if (manifest == null) {
+                            Log.w(TAG, "FILE_MANIFEST rechazado (malformado o límites alcanzados)")
+                        } else {
+                            Log.i(TAG, "Transferencia entrante: ${manifest.name} (${manifest.size} B, ${manifest.chunkCount} chunks)")
+                        }
+                        sendDeliveryAck(meshMessage)
+                        return@launch
+                    }
+                    MessageType.FILE_CHUNK -> {
+                        sendDeliveryAck(meshMessage)
+                        if (plaintext.size >= 8) {
+                            val fileId = plaintext.copyOfRange(0, 8)
+                                .joinToString("") { "%02x".format(it) }
+                            val manifest = fileTransfer.manifestOf(fileId)
+                            val complete = fileTransfer.onChunk(plaintext)
+                            if (complete != null && manifest != null) {
+                                Log.i(TAG, "Archivo completo y verificado: ${manifest.name}")
+                                onFileReceived?.invoke(peer.nodeId, manifest, complete)
+                            }
+                        }
+                        return@launch
+                    }
+                    else -> {}
+                }
+
                 val text = String(plaintext, Charsets.UTF_8)
 
                 // Entregar a la sesión (creándola si es el primer mensaje entrante)
