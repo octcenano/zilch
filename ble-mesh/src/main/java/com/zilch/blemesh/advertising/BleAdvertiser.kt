@@ -1,5 +1,6 @@
 package com.zilch.blemesh.advertising
 
+import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
 import android.bluetooth.le.AdvertiseCallback
@@ -41,6 +42,7 @@ import kotlinx.coroutines.flow.asStateFlow
  * El intercambio de identidad solo ocurre DESPUÉS de la conexión GATT,
  * que requiere que ambas partes estén dispuestas a conectarse.
  */
+@SuppressLint("MissingPermission")
 class BleAdvertiser(private val context: Context) {
 
     companion object {

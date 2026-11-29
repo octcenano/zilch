@@ -1,5 +1,6 @@
 package com.zilch.blemesh.gatt
 
+import android.annotation.SuppressLint
 import android.bluetooth.*
 import android.bluetooth.le.ScanResult
 import android.content.Context
@@ -42,6 +43,7 @@ import kotlin.coroutines.suspendCoroutine
  * - Se timeout las conexiones que no completan el handshake
  * - Los errores de conexión se manejan sin exponer información
  */
+@SuppressLint("MissingPermission")
 class GattClientManager(private val context: Context) {
 
     companion object {
