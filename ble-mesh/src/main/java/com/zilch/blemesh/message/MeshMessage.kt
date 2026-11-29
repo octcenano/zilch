@@ -333,5 +333,11 @@ enum class MessageType {
     PONG,
 
     /** Chunk de audio cifrado de una llamada de voz */
-    AUDIO
+    AUDIO,
+
+    /** Manifest de transferencia de archivo (metadata + SHA-256) */
+    FILE_MANIFEST,
+
+    /** Chunk de contenido de una transferencia de archivo */
+    FILE_CHUNK
 }
