@@ -106,6 +106,11 @@ object MeshEncryptor {
                 val keyIdLengthOffset = tagOffset + BleConfig.GCM_TAG_SIZE
                 val keyIdLength = data[keyIdLengthOffset].toInt() and 0xFF
                 val keyIdOffset = keyIdLengthOffset + 1
+                if (keyIdLength > data.size - keyIdOffset) {
+                    throw BleMeshException.MessageCorrupted(
+                        "keyId declarado excede el tamaño del payload"
+                    )
+                }
                 val keyId = String(data.copyOfRange(keyIdOffset, keyIdOffset + keyIdLength))
                 val ciphertextOffset = keyIdOffset + keyIdLength
                 val ciphertext = data.copyOfRange(ciphertextOffset, data.size)
@@ -186,20 +191,23 @@ object MeshEncryptor {
             val gcmSpec = GCMParameterSpec(BleConfig.GCM_TAG_SIZE * 8, iv)
             cipher.init(Cipher.ENCRYPT_MODE, key, gcmSpec)
 
+            // keyId derivado — debe calcularse ANTES de cifrar para poder
+            // bindarlo en el AAD de GCM (impide que un atacante reescriba
+            // el identificador de clave sin invalidar el tag)
+            val keyId = MessageDigest.getInstance("SHA-256").digest(
+                key.encoded
+            ).take(8).joinToString("") { String.format("%02x", it) }
+
             if (associatedData != null) {
                 cipher.updateAAD(associatedData)
             }
+            cipher.updateAAD(keyId.toByteArray(Charsets.UTF_8))
 
             val encrypted = cipher.doFinal(plaintext)
 
             // El tag GCM es los últimos 16 bytes del ciphertext
             val ciphertext = encrypted.copyOfRange(0, encrypted.size - BleConfig.GCM_TAG_SIZE)
             val tag = encrypted.copyOfRange(encrypted.size - BleConfig.GCM_TAG_SIZE, encrypted.size)
-
-            // keyId derivado
-            val keyId = MessageDigest.getInstance("SHA-256").digest(
-                key.encoded
-            ).take(8).joinToString("") { String.format("%02x", it) }
 
             Log.d(TAG, "Mensaje cifrado: ${plaintext.size} → ${encrypted.size} bytes")
 
@@ -237,6 +245,9 @@ object MeshEncryptor {
             if (associatedData != null) {
                 cipher.updateAAD(associatedData)
             }
+            // El keyId viaja en claro junto al payload: bindarlo en el AAD
+            // garantiza que el emisor cifró con ESTE identificador de clave
+            cipher.updateAAD(encryptedPayload.keyId.toByteArray(Charsets.UTF_8))
 
             // Reconstruir ciphertext completo (ciphertext + tag)
             val fullCiphertext = encryptedPayload.ciphertext + encryptedPayload.tag

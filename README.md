@@ -54,6 +54,9 @@ Mensaje → Cifrado AES-256-GCM → Dividido en chunks BLE
 
 - **Mensajería cifrada P2P** por Bluetooth LE
 - **Red mesh autónoma** — sin internet, sin datos móviles, sin WiFi
+- **Canal ultrasónico FSK** — datos a 100 bps por altavoz/micrófono a 18–19 kHz (inaudible), sin radio y sin permisos
+- **Suite red team** — pruebas adversariales automatizadas (bit-flipping, fuzzing, MITM, replay, cabeceras maliciosas)
+- **Pruebas de estrés poblacionales** — pipeline, sesiones y router validados a escala de 9.999.591.500 nodos (workflow nocturno)
 - **Identidad efímera** con auto-regeneración (Ed25519)
 - **Double Ratchet simplificado** — forward secrecy por mensaje (SessionKeyRatchet)
 - **Llamadas de voz BLE** — AudioRecord → AES-GCM → BLE GATT → AudioTrack
@@ -74,6 +77,7 @@ Mensaje → Cifrado AES-256-GCM → Dividido en chunks BLE
 ### En desarrollo
 
 - LoRa/Meshtastic para alcance de kilómetros
+- Li-Fi óptico (linterna ↔ cámara) y NFC para intercambio sin radio
 - Reloj offline (GPS + consenso P2P)
 - Grupos cifrados
 - Compartir archivos cifrados
@@ -194,8 +198,10 @@ parseo SMTP/IMAP y anti-inyección de cabeceras en el correo.
 
 ### Compilación automática (GitHub Actions)
 
-El repositorio incluye un workflow (`.github/workflows/build-apk.yml`) que compila la app
-en cada push a `main`, en cada PR y manualmente (workflow_dispatch):
+El repositorio incluye tres workflows:
+
+- **`.github/workflows/build-apk.yml`** — compila la app en cada push (cualquier
+  rama), en cada PR y manualmente (workflow_dispatch):
 
 - Genera `app-ui-debug.apk` y `app-ui-release-unsigned.apk`
 - Ejecuta lint, pruebas unitarias y de seguridad (en cualquier rama, no solo main)
@@ -203,6 +209,17 @@ en cada push a `main`, en cada PR y manualmente (workflow_dispatch):
 
 Sin instalar nada, puedes descargar el último APK desde:
 `https://github.com/octcenano/zilch/actions/workflows/build-apk.yml`
+
+- **`.github/workflows/stress-test.yml`** — cada noche valida el protocolo a
+  escala poblacional (espacio de identidad, rendimiento, sesiones concurrentes,
+  router, fragmentación) en modo extendido (`ZILCH_STRESS_FULL=1`).
+
+- **`.github/workflows/red-team.yml`** — en cada push, PR y semanalmente,
+  ejecuta la suite adversarial completa: red team BLE, seguridad
+  criptográfica de `crypto-engine` y seguridad del cliente de correo.
+
+Para el catálogo completo de canales sin WiFi (avión, Corea del Norte,
+anti Chat Control 2.0) véase **[docs/CANALES-SIN-WIFI.md](docs/CANALES-SIN-WIFI.md)**.
 
 ### Compilaciones reproducibles
 
@@ -307,6 +324,12 @@ zilch/
 - Base de datos SQLCipher
 - Onboarding con permisos
 - Llamadas de voz BLE
+
+### v0.3.0-alpha (actual)
+- Canal ultrasónico FSK sin radio
+- keyId autenticado en el AAD de GCM
+- Parsers endurecidos contra entrada hostil (sin OOM)
+- Suite red team y pruebas de estrés poblacionales en CI
 
 ### v0.2.0-beta
 - Store-and-Forward completo con Bloom Filters

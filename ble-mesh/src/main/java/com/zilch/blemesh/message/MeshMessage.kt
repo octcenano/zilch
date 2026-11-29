@@ -1,5 +1,6 @@
 package com.zilch.blemesh.message
 
+import com.zilch.blemesh.exception.BleMeshException
 import java.util.UUID
 
 /**
@@ -100,20 +101,33 @@ data class MeshMessage(
         fun deserialize(data: ByteArray): MeshMessage {
             val buffer = java.nio.ByteBuffer.wrap(data)
 
+            // Los tamaños viajan en claro: un atacante puede declarar
+            // longitudes absurdas. Validar contra lo que realmente queda
+            // en el buffer evita asignaciones gigantes (DoS por OOM).
+            fun longitudValida(): Int {
+                val len = buffer.int
+                if (len < 0 || len > buffer.remaining()) {
+                    throw BleMeshException.MessageCorrupted(
+                        "Longitud de campo fuera de l\u00edmites en la cabecera"
+                    )
+                }
+                return len
+            }
+
             // messageId
-            val idLen = buffer.int
+            val idLen = longitudValida()
             val idBytes = ByteArray(idLen)
             buffer.get(idBytes)
             val messageId = String(idBytes, Charsets.UTF_8)
 
             // senderNodeId
-            val senderLen = buffer.int
+            val senderLen = longitudValida()
             val senderBytes = ByteArray(senderLen)
             buffer.get(senderBytes)
             val senderNodeId = String(senderBytes, Charsets.UTF_8)
 
             // recipientNodeId
-            val recipientLen = buffer.int
+            val recipientLen = longitudValida()
             val recipientBytes = ByteArray(recipientLen)
             buffer.get(recipientBytes)
             val recipientNodeId = String(recipientBytes, Charsets.UTF_8)

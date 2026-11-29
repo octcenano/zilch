@@ -126,6 +126,11 @@ class BleMeshEngine private constructor(private val context: Context) {
     /** Agrupa los chunks de un mismo mensaje original */
     private data class ChunkKey(val senderNodeId: String, val timestamp: Long)
 
+    /** AAD compartido: autentica los campos del header junto al ciphertext */
+    private fun payloadAad(type: MessageType, senderNodeId: String, recipientNodeId: String?): ByteArray {
+        return (type.name + "|" + senderNodeId + "|" + (recipientNodeId ?: "")).toByteArray()
+    }
+
     @Volatile
     private var myNodeId: String = ""
 
@@ -285,9 +290,11 @@ class BleMeshEngine private constructor(private val context: Context) {
         withContext(Dispatchers.IO) {
             // ═══ 1. Cifrar el mensaje ═══
             val plaintext = text.toByteArray(Charsets.UTF_8)
-            // AAD: debe coincidir EXACTAMENTE con el receptor, que usa
-            // meshMessage.type.name del header parseado.
-            val headerBytes = MessageType.TEXT.name.toByteArray()
+            // AAD: binda el ciphertext al tipo, emisor y destinatario del
+            // header. Debe coincidir EXACTAMENTE con el receptor: impide que
+            // un MITM reenvuelva el payload en otra cabecera (suplantación
+            // de remitente o redirección a otro destinatario).
+            val headerBytes = payloadAad(MessageType.TEXT, myNodeId, peerNodeId)
 
             val encrypted = MeshEncryptor.encrypt(plaintext, encryptionKey, headerBytes)
 
@@ -762,7 +769,11 @@ class BleMeshEngine private constructor(private val context: Context) {
                 }
 
                 val encryptedPayload = MeshEncryptor.EncryptedPayload.fromBytes(serialized)
-                val headerBytes = meshMessage.type.name.toByteArray(Charsets.UTF_8)
+                val headerBytes = payloadAad(
+                    meshMessage.type,
+                    meshMessage.senderNodeId,
+                    meshMessage.recipientNodeId
+                )
 
                 val plaintext = MeshEncryptor.decrypt(encryptedPayload, encryptionKey, headerBytes)
                 val text = String(plaintext, Charsets.UTF_8)
