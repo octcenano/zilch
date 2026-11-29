@@ -339,5 +339,11 @@ enum class MessageType {
     FILE_MANIFEST,
 
     /** Chunk de contenido de una transferencia de archivo */
-    FILE_CHUNK
+    FILE_CHUNK,
+
+    /** Sobre con la clave de grupo cifrada para el destinatario */
+    GROUP_KEY_WRAP,
+
+    /** Mensaje cifrado con la clave de grupo */
+    GROUP_MSG
 }

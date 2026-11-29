@@ -45,6 +45,9 @@ android {
 }
 
 dependencies {
+    // ═══ Módulo criptográfico (GroupCrypto para grupos cifrados) ═══
+    implementation(project(":crypto-engine"))
+
     // ═══ AndroidX ═══
     implementation("androidx.core:core-ktx:1.12.0")
     implementation("androidx.annotation:annotation:1.7.1")

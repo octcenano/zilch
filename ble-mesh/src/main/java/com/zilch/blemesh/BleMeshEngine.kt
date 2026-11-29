@@ -119,6 +119,9 @@ class BleMeshEngine private constructor(private val context: Context) {
     /** Transferencia de archivos reanudable (manifest + SHA-256) sobre la malla */
     private val fileTransfer = FileTransferManager()
 
+    /** Grupos cifrados E2E (claves de grupo + sobres) */
+    private val groupManager = com.zilch.blemesh.group.GroupManager()
+
     // ── Estado ──────────────────────────────────────────────────────
 
     private var meshRouter: MeshRouter? = null
@@ -180,6 +183,9 @@ class BleMeshEngine private constructor(private val context: Context) {
 
     /** Archivo recibido completo y verificado: (emisor, manifest, bytes) */
     private var onFileReceived: ((senderNodeId: String, manifest: FileTransferManager.Manifest, data: ByteArray) -> Unit)? = null
+
+    /** Mensaje de grupo descifrado: (groupId, senderNodeId, fingerprint|"", texto) */
+    private var onGroupMessage: ((groupId: String, senderNodeId: String, senderFingerprint: String, text: String) -> Unit)? = null
 
     /** Cola store-and-forward: nodeId → paquetes serializados pendientes de entrega */
     private val pendingQueue = ConcurrentHashMap<String, MutableList<ByteArray>>()
@@ -256,6 +262,7 @@ class BleMeshEngine private constructor(private val context: Context) {
         ratchets.values.forEach { it.wipe() }
         ratchets.clear()
         sharedKeys.clear()
+        groupManager.destroyAll()
         pendingQueue.clear()
         _pendingCount.value = 0
 
@@ -399,8 +406,22 @@ class BleMeshEngine private constructor(private val context: Context) {
                 plaintext, encryptionKey, headerBytes,
                 ratchetCounter = ratchetKey?.first
             )
-            val serialized = encrypted.toBytes()
+            sendFragments(peer, peerNodeId, type, encrypted.toBytes())
+        }
+    }
 
+    /**
+     * Firma, fragmenta y envía (o encola) un payload YA cifrado: con
+     * clave de sesión (texto/archivos) o clave de grupo (GROUP_MSG).
+     * Devuelve true si todo se envió o quedó en cola.
+     */
+    private suspend fun sendFragments(
+        peer: PeerNode,
+        peerNodeId: String,
+        type: MessageType,
+        payload: ByteArray
+    ): Boolean {
+        return withContext(Dispatchers.IO) {
             // Fragmentar dejando sitio al header mesh dentro del MTU
             val headerLen = MeshMessage(
                 senderNodeId = myNodeId,
@@ -409,14 +430,14 @@ class BleMeshEngine private constructor(private val context: Context) {
                 encryptedPayload = null
             ).serializeHeader().size
             val chunkPayload = maxOf(40, peer.negotiatedMtu - 3 - headerLen)
-            val chunks = MessageChunker.chunk(serialized, chunkPayload + 3)
+            val chunks = MessageChunker.chunk(payload, chunkPayload + 3)
 
             val unsignedMessage = MeshMessage(
                 senderNodeId = myNodeId,
                 recipientNodeId = peerNodeId,
                 type = type,
                 totalChunks = chunks.size,
-                encryptedPayload = serialized
+                encryptedPayload = payload
             )
             // Firma Ed25519 del emisor sobre header lógico + payload cifrado
             val meshMessage = mySigningPrivateKeyBytes
@@ -451,6 +472,78 @@ class BleMeshEngine private constructor(private val context: Context) {
             allSent
         }
     }
+
+    // ═══════════════════════════════════════════════════════════════════
+    //  API PÚBLICA — GRUPOS CIFRADOS
+    // ═══════════════════════════════════════════════════════════════════
+
+    /**
+     * Crea un grupo cifrado: genera la clave de grupo, la distribuye
+     * cifrada a cada miembro (GROUP_KEY_WRAP por ECDH X25519) y la
+     * guarda en el GroupManager.
+     *
+     * Solo pueden crear grupos contactos QR v2 (con clave X25519) y el
+     * nodo local debe tener identidad X25519 (misma condición).
+     *
+     * @return nodeId → sobre enviado; miembros sin X25519 o no conocidos
+     *         quedan fuera (honestidad: no se notifican como añadidos)
+     * @throws BleMeshException.EncryptionError si no hay identidad X25519
+     */
+    suspend fun createGroup(groupId: String, name: String, memberNodeIds: List<String>): Map<String, ByteArray> {
+        val adminPriv = myX25519PrivateKeyBytes
+            ?: throw BleMeshException.EncryptionError("Identidad X25519 no disponible (se requiere QR v2)")
+
+        val pubs = memberNodeIds.mapNotNull { id ->
+            knownPeers[id]?.x25519PublicKeyBytes?.let { id to it }
+        }.toMap()
+        if (pubs.isEmpty()) {
+            throw BleMeshException.EncryptionError("Ningún miembro tiene clave X25519 (QR v1 no soporta grupos)")
+        }
+
+        val created = groupManager.createGroup(groupId, name, myNodeId, adminPriv, pubs)
+            ?: throw BleMeshException.EncryptionError("No se pudo crear el grupo (límites o argumentos)")
+        val wraps = created.second
+
+        withContext(Dispatchers.IO) {
+            for ((memberId, wrap) in wraps) {
+                val peer = knownPeers[memberId] ?: continue
+                val gid = groupId.toByteArray(Charsets.UTF_8)
+                val payload = ByteArray(1 + gid.size + 32 + wrap.size)
+                payload[0] = gid.size.toByte()
+                gid.copyInto(payload, 1)
+                peer.x25519PublicKeyBytes!!.copyInto(payload, 1 + gid.size)
+                wrap.copyInto(payload, 1 + gid.size + 32)
+                sendFragments(peer, memberId, MessageType.GROUP_KEY_WRAP, payload)
+            }
+        }
+        Log.i(TAG, "Grupo creado: $name (${wraps.size}/${memberNodeIds.size} miembros con clave distribuida)")
+        return wraps
+    }
+
+    /**
+     * Envía un mensaje cifrado de grupo a todos los miembros conocidos.
+     * El payload viaja cifrado con la clave de grupo (AES-GCM con AAD de
+     * contexto); los miembros lo verifican con la misma clave.
+     *
+     * @return número de miembros a los que se envió (o quedó en cola)
+     */
+    suspend fun sendGroupMessage(groupId: String, text: String): Int {
+        val payload = groupManager.encryptMessage(groupId, text, myNodeId)
+            ?: throw BleMeshException.EncryptionError("Grupo desconocido o no inicializado")
+
+        var sent = 0
+        withContext(Dispatchers.IO) {
+            for (memberId in groupManager.membersOf(groupId)) {
+                if (memberId == myNodeId) continue
+                val peer = knownPeers[memberId] ?: continue
+                if (sendFragments(peer, memberId, MessageType.GROUP_MSG, payload)) sent++
+            }
+        }
+        return sent
+    }
+
+    /** Abandona y destruye criptográficamente un grupo local */
+    fun leaveGroup(groupId: String): Boolean = groupManager.destroy(groupId)
 
     /**
      * Encola paquetes serializados para entrega posterior (store-and-forward).
@@ -671,6 +764,23 @@ class BleMeshEngine private constructor(private val context: Context) {
 
     /** Chunks pendientes de una transferencia entrante (reanudación) */
     fun missingFileChunks(fileId: String): List<Int>? = fileTransfer.missingChunks(fileId)
+
+    /** Registra el listener de mensajes de grupo descifrados */
+    fun setOnGroupMessage(
+        listener: ((groupId: String, senderNodeId: String, senderFingerprint: String, text: String) -> Unit)?
+    ) {
+        onGroupMessage = listener
+    }
+
+    /** Nombres de los grupos conocidos: (groupId → nombre) */
+    fun knownGroups(): Map<String, String> =
+        groupManager.groupIds.associateWith { groupManager.group(it)?.name ?: it }
+
+    /** Miembros de un grupo */
+    fun groupMembers(groupId: String): Set<String> = groupManager.membersOf(groupId)
+
+    /** Clave de grupo exportable para persistencia cifrada (SQLCipher) */
+    fun exportGroupKey(groupId: String): ByteArray? = groupManager.exportGroupKey(groupId)
 
     /** Cambia el rol adaptativo del nodo en la malla */
     fun setNodeRole(role: com.zilch.blemesh.mesh.NodeRole) {
@@ -939,41 +1049,17 @@ class BleMeshEngine private constructor(private val context: Context) {
                 }
 
                 // ═══ PASO 3: Reensamblar chunks, descifrar y entregar ═══
-                val encryptionKey = sharedKeys[peer.nodeId] ?: return@launch
+                val serialized = reassemblePayload(meshMessage) ?: return@launch
 
-                val rawChunk = meshMessage.encryptedPayload ?: return@launch
-                if (rawChunk.size <= MessageChunker.CHUNK_OVERHEAD) {
-                    Log.w(TAG, "Chunk demasiado pequeño para contener metadatos")
+                // ═══ PASO 3.0: Grupos cifrados — clave de grupo, no de sesión ═══
+                if (meshMessage.type == MessageType.GROUP_KEY_WRAP ||
+                    meshMessage.type == MessageType.GROUP_MSG
+                ) {
+                    handleGroupPayload(meshMessage, serialized)
                     return@launch
                 }
 
-                // Cada chunk lleva [seqNum:1][totalChunks:1][reserved:1] por
-                // delante (MessageChunker). Con un solo chunk se elimina la
-                // cabecera de metadatos directamente; con varios se acumulan
-                // hasta completar el mensaje y se reensamblan en orden.
-                val chunkTotal = rawChunk[1].toInt() and 0xFF
-                val serialized: ByteArray = if (chunkTotal <= 1) {
-                    MessageChunker.reassemble(listOf(rawChunk))
-                } else {
-                    val key = ChunkKey(meshMessage.senderNodeId, meshMessage.timestamp)
-                    val buffer = reassemblyBuffers.getOrPut(key) { java.util.TreeMap() }
-                    if (reassemblyBuffers.size > MAX_REASSEMBLY_BUFFERS) {
-                        val now = System.currentTimeMillis()
-                        reassemblyBuffers.entries.removeIf { now - it.key.timestamp > REASSEMBLY_TTL_MS }
-                    }
-                    val seq = rawChunk[0].toInt() and 0xFF
-                    val assembled = synchronized(buffer) {
-                        buffer[seq] = rawChunk
-                        if (buffer.size < chunkTotal) null
-                        else {
-                            val ordered = ArrayList(buffer.values)
-                            reassemblyBuffers.remove(key)
-                            MessageChunker.reassemble(ordered)
-                        }
-                    }
-                    assembled ?: return@launch
-                }
-
+                val encryptionKey = sharedKeys[peer.nodeId] ?: return@launch
                 val encryptedPayload = MeshEncryptor.EncryptedPayload.fromBytes(serialized)
 
                 // ═══ PASO 3.1: Verificar firma del emisor si trae ═══
@@ -1060,6 +1146,104 @@ class BleMeshEngine private constructor(private val context: Context) {
     private fun handleControlMessage(device: BluetoothDevice, data: ByteArray) {
         Log.d(TAG, "Mensaje de control recibido")
         // TODO: Implementar handshake y control del mesh
+    }
+
+    /**
+     * Reensambla los chunks de un mensaje recibido hasta obtener el
+     * payload completo (el mismo que firmó/cifró el emisor).
+     */
+    private fun reassemblePayload(meshMessage: MeshMessage): ByteArray? {
+        val rawChunk = meshMessage.encryptedPayload ?: return null
+        if (rawChunk.size <= MessageChunker.CHUNK_OVERHEAD) {
+            Log.w(TAG, "Chunk demasiado pequeño para contener metadatos")
+            return null
+        }
+
+        // Cada chunk lleva [seqNum:1][totalChunks:1][reserved:1] por
+        // delante (MessageChunker). Con un solo chunk se elimina la
+        // cabecera de metadatos directamente; con varios se acumulan
+        // hasta completar el mensaje y se reensamblan en orden.
+        val chunkTotal = rawChunk[1].toInt() and 0xFF
+        return if (chunkTotal <= 1) {
+            MessageChunker.reassemble(listOf(rawChunk))
+        } else {
+            val key = ChunkKey(meshMessage.senderNodeId, meshMessage.timestamp)
+            val buffer = reassemblyBuffers.getOrPut(key) { java.util.TreeMap() }
+            if (reassemblyBuffers.size > MAX_REASSEMBLY_BUFFERS) {
+                val now = System.currentTimeMillis()
+                reassemblyBuffers.entries.removeIf { now - it.key.timestamp > REASSEMBLY_TTL_MS }
+            }
+            val seq = rawChunk[0].toInt() and 0xFF
+            synchronized(buffer) {
+                buffer[seq] = rawChunk
+                if (buffer.size < chunkTotal) null
+                else {
+                    val ordered = ArrayList(buffer.values)
+                    reassemblyBuffers.remove(key)
+                    MessageChunker.reassemble(ordered)
+                }
+            }
+        }
+    }
+
+    /**
+     * Procesa GROUP_KEY_WRAP y GROUP_MSG: cifrado de grupo (no de
+     * sesión). La clave pública X25519 del admin viaja en el wrap y se
+     * valida criptográficamente al hacer unwrap.
+     */
+    private fun handleGroupPayload(meshMessage: MeshMessage, payload: ByteArray) {
+        val senderNodeId = meshMessage.senderNodeId
+
+        // Autenticidad: firma Ed25519 del emisor obligatoria en grupos
+        if (meshMessage.signature == null) {
+            Log.w(TAG, "Mensaje de grupo sin firma — descartado")
+            return
+        }
+        val senderPub = knownPeers[senderNodeId]?.publicKeyBytes
+        if (senderPub != null &&
+            !MessageSigner.verify(meshMessage.copy(encryptedPayload = payload), senderPub)
+        ) {
+            Log.w(TAG, "Firma de grupo inválida — mensaje descartado")
+            return
+        }
+
+        when (meshMessage.type) {
+            MessageType.GROUP_KEY_WRAP -> {
+                val myPriv = myX25519PrivateKeyBytes
+                if (myPriv == null) {
+                    Log.w(TAG, "GROUP_KEY_WRAP sin identidad X25519 local")
+                    return
+                }
+                if (payload.size < 2 + 32 + com.zilch.crypto.group.GroupCrypto.NONCE_SIZE) {
+                    Log.w(TAG, "GROUP_KEY_WRAP truncado")
+                    return
+                }
+                val gidLen = payload[0].toInt() and 0xFF
+                if (gidLen == 0 || payload.size < 1 + gidLen + 32) {
+                    Log.w(TAG, "GROUP_KEY_WRAP malformado")
+                    return
+                }
+                val groupId = String(payload, 1, gidLen, Charsets.UTF_8)
+                val adminPub = payload.copyOfRange(1 + gidLen, 1 + gidLen + 32)
+                val wrapped = payload.copyOfRange(1 + gidLen + 32, payload.size)
+                if (groupManager.acceptKeyWrap(groupId, wrapped, adminPub, senderNodeId, myPriv)) {
+                    Log.i(TAG, "Clave de grupo aceptada: $groupId (admin ${senderNodeId.take(8)})")
+                } else {
+                    Log.w(TAG, "GROUP_KEY_WRAP rechazado para $groupId")
+                }
+            }
+            MessageType.GROUP_MSG -> {
+                val envelope = groupManager.decryptMessage(payload, senderNodeId)
+                if (envelope == null) {
+                    Log.w(TAG, "GROUP_MSG no descifrable (grupo desconocido, sin clave o manipulado)")
+                    return
+                }
+                val fingerprint = knownPeers[senderNodeId]?.fingerprint ?: ""
+                onGroupMessage?.invoke(envelope.groupId, senderNodeId, fingerprint, envelope.text)
+                sendDeliveryAck(meshMessage)
+            }
+            else -> {}
+        }
     }
 
     private fun buildPeerInfoData(nodeId: String, publicKeyBytes: ByteArray): ByteArray {

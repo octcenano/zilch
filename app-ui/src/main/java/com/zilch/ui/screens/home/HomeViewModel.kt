@@ -247,6 +247,11 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
 
+                // Callback: mensaje de grupo cifrado (descifrado en el engine)
+                bleEngine.setOnGroupMessage { groupId, senderNodeId, senderFingerprint, text ->
+                    addIncomingGroupMessage(groupId, senderNodeId, senderFingerprint, text)
+                }
+
                 // Iniciar discovery automáticamente
                 bleEngine.startDiscovery()
                 _statusMessage.value = "BLE activo — escaneando"
@@ -462,19 +467,69 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     // ═══ GRUPOS ═══
 
     /**
-     * Crea un nuevo grupo de chat con los miembros seleccionados.
+     * Crea un nuevo grupo CIFRADO: el engine genera la clave de grupo y
+     * la distribuye por ECDH a cada miembro (GROUP_KEY_WRAP). Si el
+     * engine rechaza la creación (sin QR v2, límites), el grupo NO se
+     * muestra: no hay grupos decorativos.
      */
     fun createGroup(name: String, memberNodeIds: List<String>) {
-        val groupId = "group_${System.currentTimeMillis()}"
-        val group = GroupInfo(
+        viewModelScope.launch {
+            try {
+                val groupId = "g${System.currentTimeMillis()}"
+                val wraps = bleEngine.createGroup(groupId, name, memberNodeIds)
+                val group = GroupInfo(
+                    groupId = groupId,
+                    name = name,
+                    members = wraps.keys.toList(),
+                    createdAtMs = System.currentTimeMillis()
+                )
+                _groups.value = _groups.value + group
+                _groupMessages.value = _groupMessages.value + (groupId to emptyList())
+                Log.i("HomeViewModel", "Grupo cifrado creado: $name (${wraps.size}/${memberNodeIds.size} claves distribuidas)")
+            } catch (e: Exception) {
+                Log.e("HomeViewModel", "Error creando grupo: ${e.message}")
+                _statusMessage.value = "No se pudo crear el grupo (se requieren contactos QR v2)"
+            }
+        }
+    }
+
+    /** Registra un mensaje de grupo entrante y su grupo si es nuevo */
+    private fun addIncomingGroupMessage(groupId: String, senderNodeId: String, senderName: String, text: String) {
+        if (_groups.value.none { it.groupId == groupId }) {
+            val name = bleEngine.knownGroups()[groupId] ?: groupId
+            _groups.value = _groups.value + GroupInfo(
+                groupId = groupId,
+                name = name,
+                members = bleEngine.groupMembers(groupId).toList(),
+                createdAtMs = System.currentTimeMillis()
+            )
+        }
+        if (!_groupMessages.value.containsKey(groupId)) {
+            _groupMessages.value = _groupMessages.value + (groupId to emptyList())
+        }
+
+        val sender = senderName.ifBlank { senderNodeId.take(12) }
+        val msg = GroupMessage(
+            id = "grecv_${System.currentTimeMillis()}",
             groupId = groupId,
-            name = name,
-            members = memberNodeIds,
-            createdAtMs = System.currentTimeMillis()
+            senderNodeId = senderNodeId,
+            senderName = sender,
+            content = text,
+            timestampMs = System.currentTimeMillis(),
+            isFromLocal = false
         )
-        _groups.value = _groups.value + group
-        _groupMessages.value = _groupMessages.value + (groupId to emptyList())
-        Log.i("HomeViewModel", "Grupo creado: $name con ${memberNodeIds.size} miembros")
+        val current = _groupMessages.value.toMutableMap()
+        val groupMsgs = (current[groupId] ?: emptyList()).toMutableList()
+        groupMsgs.add(msg)
+        current[groupId] = groupMsgs
+        _groupMessages.value = current
+
+        _groups.value = _groups.value.map {
+            if (it.groupId == groupId) it.copy(
+                lastMessage = text,
+                lastMessageTimeMs = System.currentTimeMillis()
+            ) else it
+        }
     }
 
     /**
@@ -507,14 +562,14 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             ) else it
         }
 
-        // Enviar vía BLE a cada miembro del grupo
+        // Cifrar con la clave de grupo y enviar una sola vez (el engine
+        // la reparte a cada miembro; los relés no ven el contenido)
         viewModelScope.launch {
-            for (memberNodeId in group.members) {
-                try {
-                    bleEngine.sendMessage(memberNodeId, "[GRP:${groupId}]$text")
-                } catch (e: Exception) {
-                    Log.e("HomeViewModel", "Error enviando a grupo[$memberNodeId]: ${e.message}")
-                }
+            try {
+                val sent = bleEngine.sendGroupMessage(groupId, text)
+                Log.i("HomeViewModel", "Mensaje de grupo enviado a $sent/${group.members.size} miembros")
+            } catch (e: Exception) {
+                Log.e("HomeViewModel", "Error enviando mensaje de grupo: ${e.message}")
             }
         }
     }
