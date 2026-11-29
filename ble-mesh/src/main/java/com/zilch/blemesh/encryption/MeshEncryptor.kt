@@ -130,15 +130,25 @@ object MeshEncryptor {
         senderNodeId: String,
         receiverNodeId: String
     ): SecretKey {
-        // Paso 1: Material de entrada = SHA-256(pubKey_sender || pubKey_receiver)
-        val ikm = MessageDigest.getInstance("SHA-256").digest(
-            senderPublicKeyBytes + receiverPublicKeyBytes
+        // ═══ Orden canónico ═══
+        // Ambos extremos deben derivar la MISMA clave. Con la concatenación
+        // en crudo, A derivaría SHA(A||B) y B derivaría SHA(B||A): claves
+        // distintas. Ordenando el par de forma determinista (comparación
+        // lexicográfica) los dos lados obtienen idéntico IKM y salt.
+        val (firstPub, secondPub, firstId, secondId) = canonicalOrder(
+            senderPublicKeyBytes, receiverPublicKeyBytes,
+            senderNodeId, receiverNodeId
         )
 
-        // Paso 2: Salt = SHA-256("zilch-ble-mesh-v1" || senderNodeId || receiverNodeId)
+        // Paso 1: Material de entrada = SHA-256(pubKey_A || pubKey_B)
+        val ikm = MessageDigest.getInstance("SHA-256").digest(
+            firstPub + secondPub
+        )
+
+        // Paso 2: Salt = SHA-256("zilch-ble-mesh-v1" || nodeId_A || nodeId_B)
         val salt = MessageDigest.getInstance("SHA-256").digest(
             "zilch-ble-mesh-v1".toByteArray() +
-            senderNodeId.toByteArray() + receiverNodeId.toByteArray()
+            firstId.toByteArray() + secondId.toByteArray()
         )
 
         // Paso 3: HKDF-SHA256 (simplificado con HMAC chain)
@@ -244,6 +254,37 @@ object MeshEncryptor {
     }
 
     // ═══ Utilidades HKDF ══════════════════════════════════════════════
+
+    /**
+     * Ordena deterministamente un par (pubkey, nodeId) por comparación
+     * lexicográfica de la clave pública, para que ambos extremos usen
+     * la misma concatenación.
+     */
+    private fun canonicalOrder(
+        pubA: ByteArray, pubB: ByteArray,
+        idA: String, idB: String
+    ): Tuple {
+        return if (compareBytes(pubA, pubB) <= 0) Tuple(pubA, pubB, idA, idB)
+        else Tuple(pubB, pubA, idB, idA)
+    }
+
+    /** Comparación lexicográfica sin signo de dos arrays de bytes */
+    private fun compareBytes(a: ByteArray, b: ByteArray): Int {
+        val minSize = minOf(a.size, b.size)
+        for (i in 0 until minSize) {
+            val cmp = (a[i].toInt() and 0xFF) - (b[i].toInt() and 0xFF)
+            if (cmp != 0) return cmp
+        }
+        return a.size - b.size
+    }
+
+    /** Par ordenado de claves públicas e ids */
+    private data class Tuple(
+        val firstPub: ByteArray,
+        val secondPub: ByteArray,
+        val firstId: String,
+        val secondId: String
+    )
 
     private fun hmacSha256(key: ByteArray, data: ByteArray): ByteArray {
         val mac = Mac.getInstance(BleConfig.KDF_ALGORITHM)

@@ -36,6 +36,9 @@ jobs:
       - name: Compilar APK release (sin firmar)
         run: ./gradlew :app-ui:assembleRelease --no-daemon
 
+      - name: Ejecutar pruebas (unitarias y de seguridad)
+        run: ./gradlew :ble-mesh:testDebugUnitTest :mail-engine:test --no-daemon
+
       - name: Subir APK debug
         uses: actions/upload-artifact@v4
         with:

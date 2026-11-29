@@ -4,6 +4,9 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import android.util.Log
+import com.zilch.anonsurf.AnonsurfEngine
+import com.zilch.anonsurf.tor.TorManager
+import com.zilch.anonsurf.verification.TorIpVerifier
 import com.zilch.blemesh.BleMeshEngine
 import com.zilch.blemesh.mesh.PeerNode
 import com.zilch.crypto.CryptoEngine
@@ -29,6 +32,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
     private val cryptoEngine = CryptoEngine.getInstance(application)
     private val bleEngine = BleMeshEngine.getInstance(application)
+    private val anonsurfEngine = AnonsurfEngine.getInstance(application)
     private val notificationManager = MessageNotificationManager(application.applicationContext)
 
     // ═══ Estado observable ═══
@@ -103,6 +107,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         }
         loadIdentity()
         startBleEngine()
+        startTorEngine()
 
         // Initialize encrypted storage for message persistence
         try {
@@ -340,6 +345,58 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                 bleEngine.sendMessage(peerNodeId, text)
             } catch (e: Exception) {
                 Log.e("HomeViewModel", "Error enviando mensaje: ${e.message}")
+            }
+        }
+    }
+
+    // ═══════════ TOR / ANONSURF ═══════════
+
+    /**
+     * Inicia el motor Tor (proceso embebido u Orbot) y refleja su estado
+     * real en el indicador de la UI.
+     */
+    private fun startTorEngine() {
+        viewModelScope.launch {
+            try {
+                anonsurfEngine.start(viewModelScope)
+            } catch (e: Exception) {
+                Log.e("HomeViewModel", "Error iniciando Tor: ${e.message}")
+            }
+        }
+
+        viewModelScope.launch {
+            kotlinx.coroutines.flow.combine(
+                anonsurfEngine.torManagerState,
+                anonsurfEngine.torStatus
+            ) { managerState, verifierStatus ->
+                when {
+                    _isKillSwitchActive.value -> TorStatus.KILL_SWITCH
+                    managerState == TorManager.TorState.READY &&
+                            verifierStatus == TorIpVerifier.TorStatus.ACTIVE -> TorStatus.ACTIVE
+                    managerState == TorManager.TorState.STARTING ||
+                            managerState == TorManager.TorState.BOOTSTRAPPING -> TorStatus.CHECKING
+                    else -> TorStatus.INACTIVE
+                }
+            }.collect { status -> _torStatus.value = status }
+        }
+
+        anonsurfEngine.setOnKillSwitchStateChanged { active, _ ->
+            if (active) {
+                _isKillSwitchActive.value = true
+                _torStatus.value = TorStatus.KILL_SWITCH
+            }
+        }
+    }
+
+    /**
+     * Verifica que el tráfico sale realmente por Tor (comprueba IP de salida).
+     */
+    fun verifyTor() {
+        viewModelScope.launch {
+            try {
+                anonsurfEngine.verifyTorConnection()
+            } catch (e: Exception) {
+                Log.e("HomeViewModel", "Error verificando Tor: ${e.message}")
             }
         }
     }

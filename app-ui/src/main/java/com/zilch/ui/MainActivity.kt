@@ -34,6 +34,8 @@ import com.zilch.ui.screens.contacts.ContactsScreen
 import com.zilch.ui.screens.home.HomeViewModel
 import com.zilch.ui.screens.inbox.InboxMessage
 import com.zilch.ui.screens.inbox.InboxScreen
+import com.zilch.ui.screens.mail.MailViewModel
+import com.zilch.ui.screens.mail.MailScreen
 import com.zilch.ui.screens.groups.GroupListScreen
 import com.zilch.ui.screens.groups.GroupChatScreen
 import com.zilch.ui.screens.onboarding.OnboardingScreen
@@ -73,7 +75,7 @@ fun ZilchNavGraph() {
     val currentRoute = navBackStackEntry?.destination?.route
 
     // Screens with bottom bar
-    val bottomBarRoutes = listOf(Routes.CHATS, Routes.GROUP_LIST, Routes.SETTINGS)
+    val bottomBarRoutes = listOf(Routes.CHATS, Routes.GROUP_LIST, Routes.MAIL, Routes.SETTINGS)
     val showBottomBar = currentRoute in bottomBarRoutes
 
     // Datos reales de los motores BLE y crypto
@@ -245,6 +247,33 @@ fun ZilchNavGraph() {
             }
 
             // ═══ AJUSTES ═══
+            // ═══ CORREO (cuenta real por Tor) ═══
+            composable(Routes.MAIL) {
+                val mailViewModel: MailViewModel = viewModel()
+                val mailState by mailViewModel.state.collectAsState()
+                val mailMessages by mailViewModel.messages.collectAsState()
+                val mailError by mailViewModel.error.collectAsState()
+                val mailTor by mailViewModel.routeThroughTor.collectAsState()
+                val mailAccount by mailViewModel.accountEmail.collectAsState()
+
+                MailScreen(
+                    state = mailState,
+                    messages = mailMessages,
+                    error = mailError,
+                    routeThroughTor = mailTor,
+                    accountEmail = mailAccount,
+                    onConnect = { email, pass, iHost, iPort, sHost, sPort, useTor ->
+                        mailViewModel.connect(email, pass, iHost, iPort, sHost, sPort, useTor)
+                    },
+                    onRefresh = { mailViewModel.refresh() },
+                    onDisconnect = { mailViewModel.disconnect() },
+                    onSend = { to, subject, body, onResult ->
+                        mailViewModel.send(to, subject, body, onResult)
+                    },
+                    onWipe = { mailViewModel.wipe() }
+                )
+            }
+
             composable(Routes.SETTINGS) {
                 val torStatusText = when (torStatus) {
                     com.zilch.ui.components.TorStatus.ACTIVE -> "Activo"
@@ -266,7 +295,7 @@ fun ZilchNavGraph() {
                     torStatusColor = torStatusColor,
                     isKillSwitchActive = isKillSwitchActive,
                     notificationsEnabled = notificationsEnabled,
-                    onVerifyTor = { /* Verificar Tor */ },
+                    onVerifyTor = { homeViewModel.verifyTor() },
                     onShowQr = { navController.navigate(Routes.QR_RECEIVE) },
                     onEmergencyDestroy = {
                         homeViewModel.emergencyDestroy()

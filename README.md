@@ -61,6 +61,7 @@ Mensaje → Cifrado AES-256-GCM → Dividido en chunks BLE
 - **Verificación de identidad** — QR + fingerprint verbal (anti-MITM)
 - **Personas de confianza** — contactos verificados con nombres personalizados
 - **Bandeja .onion** — correo P2P asíncromo
+- **Correo real por Tor** — IMAP/SMTP con TLS obligatorio, credenciales solo en memoria y tráfico por SOCKS5 de Tor
 - **Instalación por contagio** — servidor HTTP local para compartir APK offline
 - **Store-and-Forward** — mensajes en cola con TTL para nodos offline
 - **Proof-of-Work** — anti-DDoS en cabeceras mesh
@@ -104,12 +105,20 @@ Mensaje → Cifrado AES-256-GCM → Dividido en chunks BLE
 - Bridge support (obfs4, Snowflake) para evadir DPI
 - Interceptor de seguridad en cada petición HTTP
 
+### mail-engine
+- Cliente IMAP/SMTP en Kotlin puro (coroutines), testeable sin red
+- TLS obligatorio: implícito (993/465) o STARTTLS verificado para 587 — nunca texto claro
+- Todo el tráfico enrutable por Tor (SOCKS5 127.0.0.1:9050)
+- Credenciales como CharArray en memoria, borradas con wipe() — nunca persistidas
+- Saneado anti-inyección de cabeceras (Subject/From) y dot-stuffing RFC 5321
+
 ### app-ui
 - Single Activity con Navigation Compose
 - 12 pantallas: Onboarding, Needs, Chats, Chat, Contacts, Trusted Persons, QR Send, QR Scan, Inbox, Settings, Voice Call, Onboarding
-- Bottom navigation bar (Chats, Bandeja, Ajustes)
+- Bottom navigation bar (Chats, Bandeja, Correo, Ajustes)
 - FAB con acciones rápidas (escanear QR, mostrar QR)
-- Indicador de estado Tor en tiempo real
+- Indicador de estado Tor en tiempo real (arranca automáticamente con la app)
+- Sección Correo: conectar cuenta IMAP/SMTP, leer y enviar por Tor
 - Botón de emergencia de doble toque
 - Tema OLED oscuro optimizado
 - Búsqueda de chats
@@ -131,6 +140,9 @@ Mensaje → Cifrado AES-256-GCM → Dividido en chunks BLE
 - **DNS Leak** → Resolución DNS vía proxy SOCKS5
 - **IP Leak** → Kill Switch + health check proactivo
 - **Replay Attack** → Contadores de nonce en SessionKeyRatchet
+- **Inyección de cabeceras SMTP/IMAP** → Saneado de Subject y quoting de argumentos
+- **Credenciales en disco** → Contraseñas como CharArray en memoria con wipe()
+- **Cleartext email** → TLS obligatorio; se aborta si el servidor no ofrece STARTTLS
 - **Key Compromise** → Forward secrecy (Double Ratchet)
 - **DDoS P2P** → Proof-of-Work en cabeceras mesh
 - **RAM Dump** → Memory sanitization con Arrays.fill
@@ -169,12 +181,24 @@ export JAVA_HOME=/usr
 
 APK generado en: `app-ui/build/outputs/apk/debug/app-ui-debug.apk`
 
+### Pruebas
+
+```bash
+./gradlew :ble-mesh:testDebugUnitTest :mail-engine:test --no-daemon
+```
+
+El proyecto incluye 72 pruebas unitarias, entre ellas pruebas de seguridad:
+cifrado AES-GCM (alteración, clave errónea, AAD), ratchet y anti-replay, fragmentación
+BLE (chunks perdidos/duplicados/desordenados), derivación de clave compartida simétrica,
+parseo SMTP/IMAP y anti-inyección de cabeceras en el correo.
+
 ### Compilación automática (GitHub Actions)
 
 El repositorio incluye un workflow (`.github/workflows/build-apk.yml`) que compila la app
 en cada push a `main`, en cada PR y manualmente (workflow_dispatch):
 
 - Genera `app-ui-debug.apk` y `app-ui-release-unsigned.apk`
+- Ejecuta las pruebas unitarias y de seguridad
 - Los publica como artifacts descargables en la pestaña **Actions** de cada ejecución
 
 Sin instalar nada, puedes descargar el último APK desde:

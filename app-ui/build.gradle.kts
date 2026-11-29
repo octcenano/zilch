@@ -67,6 +67,7 @@ dependencies {
     implementation(project(":anonsurf-engine"))
     implementation(project(":crypto-engine"))
     implementation(project(":ble-mesh"))
+    implementation(project(":mail-engine"))
 
     // ═══ Jetpack Compose (100% open source, parte de AndroidX) ═══
     val composeBom = platform("androidx.compose:compose-bom:2024.01.00")
