@@ -59,20 +59,31 @@ object EncryptedStorage {
 
         SQLiteDatabase.loadLibs(context)
 
-        // SQLCipher 4.x: openDatabase con passphrase como String
+        // SQLCipher 4.x: openDatabase con passphrase como String.
+        // La instancia se asigna SOLO si la apertura y el esquema
+        // completan: nunca dejar una DB abierta a medio inicializar.
         val passphraseStr = String(passphraseBytes!!, Charsets.UTF_8)
-        database = SQLiteDatabase.openDatabase(
+        val db = SQLiteDatabase.openDatabase(
             dbPath.absolutePath,
             passphraseStr,
             null,
             SQLiteDatabase.CREATE_IF_NECESSARY
         )
 
-        database?.execSQL("PRAGMA cipher_compatibility = 4")
-        database?.execSQL("PRAGMA cipher_page_size = 4096")
-        database?.execSQL("PRAGMA journal_mode=WAL")
+        try {
+            db.execSQL("PRAGMA cipher_compatibility = 4")
+            db.execSQL("PRAGMA cipher_page_size = 4096")
+            db.execSQL("PRAGMA journal_mode=WAL")
 
-        createTables()
+            createTables(db)
+        } catch (e: Exception) {
+            try { db.close() } catch (ignored: Exception) {}
+            passphraseBytes?.fill(0)
+            passphraseBytes = null
+            throw e
+        }
+
+        database = db
         Log.i(TAG, "Base de datos cifrada inicializada")
     }
 
@@ -469,9 +480,7 @@ object EncryptedStorage {
 
     // ═══ Schema ════════════════════════════════════════════════════
 
-    private fun createTables() {
-        val db = database ?: return
-
+    private fun createTables(db: SQLiteDatabase) {
         db.execSQL(
             """
             CREATE TABLE IF NOT EXISTS messages (

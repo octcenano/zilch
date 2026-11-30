@@ -3,6 +3,7 @@ package com.zilch.ui
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.zilch.crypto.storage.EncryptedStorage
+import org.junit.Before
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -28,6 +29,24 @@ class EncryptedStorageInstrumentedTest {
     private fun dbFile(): File {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         return File(context.filesDir, "zilch_encrypted.db")
+    }
+
+    @Before
+    fun asegurarBaseDeDatosOperativa() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val operativa = try {
+            EncryptedStorage.getAllChatMessages()
+            true
+        } catch (e: Exception) {
+            false
+        }
+        if (!operativa) {
+            // La app dejó la DB rota o a medio inicializar: wipe y reinit
+            // limpios con semilla de prueba. Si SQLCipher falla de verdad,
+            // la excepción real salta aquí y el test la muestra.
+            EncryptedStorage.forensicDestroy(context)
+            EncryptedStorage.initialize(context, "semilla-instrumentada-zilch".toByteArray())
+        }
     }
 
     @Test
