@@ -54,6 +54,12 @@ class EncryptedStorageInstrumentedTest {
     @Test
     fun lasConversacionesSobrevivenAlReinicioDelProceso() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
+        // La SRK debe ser IDENTICA en cada carga: de ella depende que la
+        // passphrase (y por tanto la DB) sea la misma tras un reinicio real.
+        val srk1 = StorageRootKeyManager.loadOrCreate(context)
+        val srk2 = StorageRootKeyManager.loadOrCreate(context)
+        assertArrayEquals("La SRK debe ser estable entre cargas", srk1, srk2)
+
         // DB nueva con la SRK (la misma clave estable que usa la app en
         // produccion, no una semilla de identidad efimera)
         EncryptedStorage.close()

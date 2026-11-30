@@ -52,7 +52,7 @@ jobs:
             exit_code=$?
             # Capturar logcat SIEMPRE (éxito o fallo): es la única forma
             # de diagnosticar errores de inicialización en el dispositivo.
-            adb logcat -d > logcat-zilch.txt || true
+            adb logcat -d > "$GITHUB_WORKSPACE/logcat-zilch.txt" || true
             exit $exit_code
 
       - name: Subir logcat del emulador

@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import net.sqlcipher.Cursor
 import net.sqlcipher.database.SQLiteDatabase
+import net.sqlcipher.database.SQLiteOpenHelper
 import java.io.File
 import java.security.SecureRandom
 
@@ -31,7 +32,8 @@ import java.security.SecureRandom
  * - La DB se almacena en getFilesDir() (privado a la app)
  * - La SRK nunca se escribe en claro en disco
  * - Al panic: wipe de archivos + SRK + wipe de passphrase en RAM
- * - journal_mode DELETE (la capa Java de SQLCipher no soporta bien WAL)
+ * - Se usa SQLiteOpenHelper (camino canónico de SQLCipher) sin PRAGMA
+ *   de cifrado: los defaults de 4.5.4 ya son compat=4/page=4096/DELETE
  * - Sin external storage NUNCA
  */
 object EncryptedStorage {
@@ -67,13 +69,11 @@ object EncryptedStorage {
             return
         }
 
-        val dbPath = File(context.filesDir, DB_NAME)
-
         SQLiteDatabase.loadLibs(context)
 
-        // Toda la operación es atómica: la instancia se asigna SOLO si
-        // apertura + PRAGMA + esquema completan, y ante cualquier fallo
-        // se limpia la passphrase de memoria.
+        // Toda la operación es atómica: la instancia se asigna SOLO si la
+        // apertura y el esquema completan, y ante cualquier fallo se
+        // limpia la passphrase de memoria.
         passphraseBytes = derivePassphrase(identitySeed)
 
         try {
@@ -81,32 +81,29 @@ object EncryptedStorage {
             // aleatorios a String UTF-8 directamente es con pérdida (los
             // bytes no-ASCII colapsan a U+FFFD) y degradaría la entropía.
             val passphraseStr = passphraseBytes!!.toHex()
-            val db = SQLiteDatabase.openDatabase(
-                dbPath.absolutePath,
-                passphraseStr,
-                null,
-                SQLiteDatabase.CREATE_IF_NECESSARY
-            )
 
-            try {
-                // Los PRAGMA que devuelven filas (journal_mode devuelve el modo
-                // activo) NO se pueden ejecutar con execSQL() en Android:
-                // "Queries cannot be performed using execSQL(), use query()
-                // instead". Se consumen con rawQuery para aplicarlos igualmente.
-                db.rawQuery("PRAGMA cipher_compatibility = 4", null).use { it.moveToFirst() }
-                db.rawQuery("PRAGMA cipher_page_size = 4096", null).use { it.moveToFirst() }
-                // journal_mode DELETE (rollback journal, el modo por defecto):
-                // la capa Java de net.sqlcipher es de una sola conexión y no
-                // soporta bien WAL — reabrir una DB existente en WAL tras
-                // close() fallaba con "out of memory". DELETE es robusto y
-                // evita los archivos -wal/-shm auxiliares.
-                db.rawQuery("PRAGMA journal_mode=DELETE", null).use { it.moveToFirst() }
+            // SQLiteOpenHelper es el camino canónico de SQLCipher para
+            // crear/abrir/REABRIR la DB. (openDatabase() crudo fallaba al
+            // reabrir un archivo existente: "out of memory" en toda
+            // operación posterior.) No se tocan PRAGMA de cifrado:
+            // cipher_compatibility=4, cipher_page_size=4096 y
+            // journal_mode=DELETE ya son los valores por defecto de
+            // SQLCipher 4.5.4, y fijarlos tras el open es fuente de fallos.
+            val helper = object : SQLiteOpenHelper(context, DB_NAME, null, DB_VERSION) {
+                override fun onCreate(db: SQLiteDatabase) {
+                    createTables(db)
+                }
 
-                createTables(db)
-            } catch (e: Exception) {
-                try { db.close() } catch (ignored: Exception) {}
-                throw e
+                override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+                    // Esquema v1; migraciones futuras aquí
+                }
             }
+            val db = helper.getWritableDatabase(passphraseStr)
+
+            // Sonda: SQLCipher valida la clave al leer; si la passphrase
+            // no corresponde al archivo existente, falla AQUÍ (y no a mitad
+            // de una operación del usuario).
+            db.rawQuery("SELECT count(*) FROM sqlite_master", null).use { it.moveToFirst() }
 
             database = db
             Log.i(TAG, "Base de datos cifrada inicializada")
