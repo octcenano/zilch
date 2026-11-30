@@ -3,6 +3,7 @@ package com.zilch.ui
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.zilch.crypto.storage.EncryptedStorage
+import com.zilch.crypto.storage.StorageRootKeyManager
 import org.junit.Before
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -47,6 +48,68 @@ class EncryptedStorageInstrumentedTest {
         assertTrue(
             "EncryptedStorage debe quedar inicializado antes de cada test",
             EncryptedStorage.isInitialized()
+        )
+    }
+
+    @Test
+    fun lasConversacionesSobrevivenAlReinicioDelProceso() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        // DB nueva con la SRK (la misma clave estable que usa la app en
+        // produccion, no una semilla de identidad efimera)
+        EncryptedStorage.close()
+        EncryptedStorage.forensicDestroy(context)
+        EncryptedStorage.initialize(context)
+
+        val id = uid("persist")
+        val peerId = uid("peer-persist")
+        EncryptedStorage.storeChatMessage(
+            messageId = id,
+            peerNodeId = peerId,
+            content = "sobrevive-reinicio-${uid("y")}",
+            isFromLocal = true,
+            timestampMs = System.currentTimeMillis()
+        )
+
+        // Simular reinicio del proceso: cierre limpio y reapertura con la
+        // misma SRK. Con el diseno anterior (passphrase derivada de la
+        // identidad efimera) este paso era imposible: la DB quedaba
+        // ilegible tras el reinicio.
+        EncryptedStorage.close()
+        EncryptedStorage.initialize(context)
+
+        val leido = EncryptedStorage.getAllChatMessages()[peerId]
+            ?.firstOrNull { it.messageId == id }
+        assertNotNull("El mensaje debe sobrevivir a la reapertura con la misma SRK", leido)
+    }
+
+    @Test
+    fun elBotonDePanicoDestruyeLosDatosDeFormaIrrecuperable() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        EncryptedStorage.close()
+        EncryptedStorage.forensicDestroy(context)
+        EncryptedStorage.initialize(context)
+
+        val peerId = uid("peer-panico")
+        EncryptedStorage.storeChatMessage(
+            messageId = uid("msg-panico"),
+            peerNodeId = peerId,
+            content = "antes-del-panico-${uid("z")}",
+            isFromLocal = true,
+            timestampMs = System.currentTimeMillis()
+        )
+        EncryptedStorage.close()
+
+        // Panico: DB + SRK destruidas
+        EncryptedStorage.forensicDestroy(context)
+        StorageRootKeyManager.destroy(context)
+
+        // La app genera una SRK nueva y una DB fresca: el mensaje anterior
+        // no existe, y la SRK antigua (irrecuperable) garantiza que ni un
+        // residuo fisico de la DB anterior podria descifrarse.
+        EncryptedStorage.initialize(context)
+        assertTrue(
+            "El mensaje anterior al panico debe haber desaparecido",
+            EncryptedStorage.getAllChatMessages()[peerId].isNullOrEmpty()
         )
     }
 

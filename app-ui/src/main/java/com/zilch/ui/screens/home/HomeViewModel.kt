@@ -18,6 +18,7 @@ import com.zilch.ui.screens.groups.GroupInfo
 import com.zilch.ui.screens.groups.GroupMessage
 import com.zilch.ui.screens.contacts.TrustedPerson
 import com.zilch.crypto.storage.EncryptedStorage
+import com.zilch.crypto.storage.StorageRootKeyManager
 import kotlinx.coroutines.delay
 import com.zilch.ui.notifications.MessageNotificationManager
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -109,10 +110,11 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         startBleEngine()
         startTorEngine()
 
-        // Initialize encrypted storage for message persistence
+        // Inicializar almacenamiento cifrado con la SRK (misma clave que
+        // ZilchApp): estable entre reinicios, sin acoplar la passphrase
+        // de la DB a la identidad efímera.
         try {
-            val seed = cryptoEngine.identityManager.currentIdentity.publicKeyBytes
-            EncryptedStorage.initialize(application, seed)
+            EncryptedStorage.initialize(application)
             loadPersistedMessages()
         } catch (e: Exception) {
             Log.e("HomeViewModel", "Error init storage: ${e.message}")
@@ -171,6 +173,13 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
         try {
             EncryptedStorage.forensicDestroy(getApplication<Application>())
+        } catch (_: Exception) {
+        }
+
+        // Sin SRK, una futura DB cifrada con la clave anterior es
+        // irrecuperable incluso si el archivo sobreviviera al borrado.
+        try {
+            StorageRootKeyManager.destroy(getApplication<Application>())
         } catch (_: Exception) {
         }
     }

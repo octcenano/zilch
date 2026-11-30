@@ -15,18 +15,22 @@ import java.security.SecureRandom
  * ═══════════════════════════════════════════════════════════════════════════
  *
  * Todo el almacenamiento pasa por SQLCipher (AES-256-CBC).
- * La passphrase se deriva de la identidad efímera actual:
+ * La passphrase se deriva de la clave raíz de almacenamiento (SRK,
+ * ver [StorageRootKeyManager]): aleatoria, estable entre reinicios y
+ * rotaciones de identidad, cifrada en reposo con AndroidKeyStore:
  *
- *   passphrase = HKDF(identity.seed, "zilch-sqlcipher-v1", 32bytes)
+ *   passphrase = hex(HKDF(SRK, "zilch-sqlcipher-v1", 32bytes))
  *
- * Cuando la identidad se destruye (botón de pánico), la passphrase
- * se pierde y TODOS los datos cifrados se vuelven basura inútil.
+ * Cuando el usuario pulsa el botón de pánico se destruyen DB + SRK:
+ * la passphrase se pierde y TODOS los datos cifrados se vuelven
+ * irrecuperables. Un reinicio normal NO destruye nada ([close]).
  *
  * PROPIEDADES:
  * - Cero archivos en directorios públicos de Android
  * - Cero datos en SharedPreferences
  * - La DB se almacena en getFilesDir() (privado a la app)
- * - Al panic: wipe de archivos + wipe de passphrase en RAM
+ * - La SRK nunca se escribe en claro en disco
+ * - Al panic: wipe de archivos + SRK + wipe de passphrase en RAM
  * - WAL mode para rendimiento
  * - Sin external storage NUNCA
  */
@@ -40,11 +44,22 @@ object EncryptedStorage {
     private var passphraseBytes: ByteArray? = null
 
     /**
-     * Inicializa la base de datos cifrada.
+     * Inicializa la base de datos cifrada con la clave raíz de
+     * almacenamiento (SRK): estable entre reinicios y rotaciones de
+     * identidad, protegida por AndroidKeyStore (ver
+     * [StorageRootKeyManager]). Es el camino que usa la app.
+     */
+    fun initialize(context: Context) {
+        initialize(context, StorageRootKeyManager.loadOrCreate(context))
+    }
+
+    /**
+     * Inicializa la base de datos cifrada derivando la passphrase de la
+     * semilla proporcionada. Reservado para tests instrumentados con
+     * semilla controlada; la app usa [initialize] con SRK.
      *
      * @param context Contexto Android
-     * @param identitySeed Semilla de la identidad actual (32 bytes)
-     *                     Se usa para derivar la passphrase de cifrado.
+     * @param identitySeed Semilla (>= 32 bytes) para derivar la passphrase
      */
     fun initialize(context: Context, identitySeed: ByteArray) {
         if (database?.isOpen == true) {
@@ -52,44 +67,53 @@ object EncryptedStorage {
             return
         }
 
-        // Derivar passphrase de la semilla de identidad
-        passphraseBytes = derivePassphrase(identitySeed)
-
         val dbPath = File(context.filesDir, DB_NAME)
 
         SQLiteDatabase.loadLibs(context)
 
-        // SQLCipher 4.x: openDatabase con passphrase como String.
-        // La instancia se asigna SOLO si la apertura y el esquema
-        // completan: nunca dejar una DB abierta a medio inicializar.
-        val passphraseStr = String(passphraseBytes!!, Charsets.UTF_8)
-        val db = SQLiteDatabase.openDatabase(
-            dbPath.absolutePath,
-            passphraseStr,
-            null,
-            SQLiteDatabase.CREATE_IF_NECESSARY
-        )
+        // Toda la operación es atómica: la instancia se asigna SOLO si
+        // apertura + PRAGMA + esquema completan, y ante cualquier fallo
+        // se limpia la passphrase de memoria.
+        passphraseBytes = derivePassphrase(identitySeed)
 
         try {
-            // Los PRAGMA que devuelven filas (journal_mode devuelve el modo
-            // activo) NO se pueden ejecutar con execSQL() en Android:
-            // "Queries cannot be performed using execSQL(), use query()
-            // instead". Se consumen con rawQuery para aplicarlos igualmente.
-            db.rawQuery("PRAGMA cipher_compatibility = 4", null).use { it.moveToFirst() }
-            db.rawQuery("PRAGMA cipher_page_size = 4096", null).use { it.moveToFirst() }
-            db.rawQuery("PRAGMA journal_mode=WAL", null).use { it.moveToFirst() }
+            // Passphrase SIEMPRE en hex (64 chars): convertir bytes
+            // aleatorios a String UTF-8 directamente es con pérdida (los
+            // bytes no-ASCII colapsan a U+FFFD) y degradaría la entropía.
+            val passphraseStr = passphraseBytes!!.toHex()
+            val db = SQLiteDatabase.openDatabase(
+                dbPath.absolutePath,
+                passphraseStr,
+                null,
+                SQLiteDatabase.CREATE_IF_NECESSARY
+            )
 
-            createTables(db)
+            try {
+                // Los PRAGMA que devuelven filas (journal_mode devuelve el modo
+                // activo) NO se pueden ejecutar con execSQL() en Android:
+                // "Queries cannot be performed using execSQL(), use query()
+                // instead". Se consumen con rawQuery para aplicarlos igualmente.
+                db.rawQuery("PRAGMA cipher_compatibility = 4", null).use { it.moveToFirst() }
+                db.rawQuery("PRAGMA cipher_page_size = 4096", null).use { it.moveToFirst() }
+                db.rawQuery("PRAGMA journal_mode=WAL", null).use { it.moveToFirst() }
+
+                createTables(db)
+            } catch (e: Exception) {
+                try { db.close() } catch (ignored: Exception) {}
+                throw e
+            }
+
+            database = db
+            Log.i(TAG, "Base de datos cifrada inicializada")
         } catch (e: Exception) {
-            try { db.close() } catch (ignored: Exception) {}
             passphraseBytes?.fill(0)
             passphraseBytes = null
             throw e
         }
-
-        database = db
-        Log.i(TAG, "Base de datos cifrada inicializada")
     }
+
+    private fun ByteArray.toHex(): String =
+        joinToString("") { "%02x".format(it) }
 
     // ═══ Mensajes cifrados ════════════════════════════════════════
 
@@ -450,13 +474,32 @@ object EncryptedStorage {
      * Destrucción forense de toda la base de datos.
      * Sobreescribe archivos con bytes aleatorios antes de borrar.
      */
+    /**
+     * Cierra la base de datos de forma limpia (fin de sesión normal).
+     * NO destruye nada: los datos persisten para la próxima apertura
+     * (la SRK sigue intacta). Para destrucción real, [forensicDestroy].
+     */
+    fun close() {
+        try {
+            database?.close()
+            database = null
+            passphraseBytes?.fill(0)
+            passphraseBytes = null
+            Log.i(TAG, "Base de datos cerrada (persistente)")
+        } catch (e: Exception) {
+            Log.e(TAG, "Error cerrando DB: ${e.message}")
+        }
+    }
+
     fun forensicDestroy(context: Context) {
         Log.e(TAG, "DESTRUCCIÓN FORENSE DE BASE DE DATOS")
 
         try {
-            // 1. Cerrar DB
-            database?.close()
+            // 1. Cerrar DB (database = null primero: si close() lanza,
+            //    no debe quedar una referencia a un handle cerrado)
+            val db = database
             database = null
+            db?.close()
 
             // 2. Wipe passphrase de memoria
             passphraseBytes?.let { SecureRandom().nextBytes(it) }

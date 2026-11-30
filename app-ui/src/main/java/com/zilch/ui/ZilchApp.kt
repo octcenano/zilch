@@ -43,14 +43,13 @@ class ZilchApp : Application() {
         CryptoEngine.getInstance(this)
         BleMeshEngine.getInstance(this)
 
-        // Inicializar almacenamiento cifrado con la semilla de la identidad.
-        // La DB se cifra con una passphrase derivada de la semilla.
-        // Cuando la identidad se destruye, la passphrase se pierde
-        // y los datos cifrados se vuelven inútiles.
+        // Inicializar almacenamiento cifrado con la clave raíz de
+        // almacenamiento (SRK): aleatoria, cifrada con AndroidKeyStore y
+        // ESTABLE entre reinicios. Desacoplar la passphrase de la identidad
+        // efímera es lo que hace que las conversaciones persistan de verdad;
+        // el botón de pánico destruye DB + SRK.
         try {
-            val crypto = CryptoEngine.getInstance(this)
-            val identity = crypto.identityManager.currentIdentity
-            EncryptedStorage.initialize(this, identity.seed)
+            EncryptedStorage.initialize(this)
             Log.i(TAG, "EncryptedStorage inicializado")
         } catch (e: Exception) {
             // Stacktrace completo: e.message solo no permite diagnosticar
@@ -69,11 +68,14 @@ class ZilchApp : Application() {
         CryptoEngine.destroyInstance()
         BleMeshEngine.destroyInstance()
 
-        // Destrucción forense de la base de datos cifrada
+        // Cierre limpio de la DB: los datos PERSISTEN para el próximo
+        // arranque (la SRK queda intacta). La destrucción de datos solo
+        // la hace el botón de pánico (emergencyDestroy), no el fin normal
+        // del proceso.
         try {
-            EncryptedStorage.forensicDestroy(this)
+            EncryptedStorage.close()
         } catch (e: Exception) {
-            Log.e(TAG, "Error en destrucción forense: ${e.message}")
+            Log.e(TAG, "Error cerrando storage: ${e.message}")
         }
 
         Log.w(TAG, "=== ZILCH TERMINADO ===")
