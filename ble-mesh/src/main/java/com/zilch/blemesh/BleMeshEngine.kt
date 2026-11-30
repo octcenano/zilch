@@ -84,12 +84,6 @@ class BleMeshEngine private constructor(private val context: Context) {
         private const val PENDING_FLUSH_INTERVAL_MS = 10_000L
         private const val VOICE_CALL_KEY_LABEL = "zilch-voice-call-v1"
 
-        /** Máximo de mensajes a medio reensamblar simultáneamente */
-        private const val MAX_REASSEMBLY_BUFFERS = 64
-
-        /** Vida útil de un buffer de reensamblado incompleto */
-        private const val REASSEMBLY_TTL_MS = 60_000L
-
         @Volatile
         private var instance: BleMeshEngine? = null
 
@@ -129,16 +123,6 @@ class BleMeshEngine private constructor(private val context: Context) {
     private val _sessionMap = ConcurrentHashMap<String, NearbyChatSession>()
     private val sharedKeys = ConcurrentHashMap<String, SecretKey>()
 
-    /** Buffers de reensamblado de chunks: clave = (emisor, timestamp del mensaje) */
-    private val reassemblyBuffers = java.util.concurrent.ConcurrentHashMap<ChunkKey, java.util.TreeMap<Int, ByteArray>>()
-
-    /** Agrupa los chunks de un mismo mensaje original */
-    private data class ChunkKey(val senderNodeId: String, val timestamp: Long)
-
-    /** AAD compartido: autentica los campos del header junto al ciphertext */
-    private fun payloadAad(type: MessageType, senderNodeId: String, recipientNodeId: String?): ByteArray {
-        return (type.name + "|" + senderNodeId + "|" + (recipientNodeId ?: "")).toByteArray()
-    }
 
     @Volatile
     private var myNodeId: String = ""
@@ -392,7 +376,7 @@ class BleMeshEngine private constructor(private val context: Context) {
             // header. Debe coincidir EXACTAMENTE con el receptor: impide que
             // un MITM reenvuelva el payload en otra cabecera (suplantación
             // de remitente o redirección a otro destinatario).
-            val headerBytes = payloadAad(type, myNodeId, peerNodeId)
+            val headerBytes = com.zilch.blemesh.encryption.MeshPayloadCodec.payloadAad(type, myNodeId, peerNodeId)
 
             // Con contacto QR v2 se usa ratchet simétrico: clave distinta
             // por mensaje, la anterior se borra (forward secrecy)
@@ -1056,7 +1040,7 @@ class BleMeshEngine private constructor(private val context: Context) {
                 }
 
                 // ═══ PASO 3: Reensamblar chunks, descifrar y entregar ═══
-                val serialized = reassemblePayload(meshMessage) ?: return@launch
+                val serialized = com.zilch.blemesh.encryption.MeshPayloadCodec.reassemble(meshMessage) ?: return@launch
 
                 // ═══ PASO 3.0: Grupos cifrados — clave de grupo, no de sesión ═══
                 if (meshMessage.type == MessageType.GROUP_KEY_WRAP ||
@@ -1095,7 +1079,7 @@ class BleMeshEngine private constructor(private val context: Context) {
                     encryptionKey
                 }
 
-                val headerBytes = payloadAad(
+                val headerBytes = com.zilch.blemesh.encryption.MeshPayloadCodec.payloadAad(
                     meshMessage.type,
                     meshMessage.senderNodeId,
                     meshMessage.recipientNodeId
@@ -1153,44 +1137,6 @@ class BleMeshEngine private constructor(private val context: Context) {
     private fun handleControlMessage(device: BluetoothDevice, data: ByteArray) {
         Log.d(TAG, "Mensaje de control recibido")
         // TODO: Implementar handshake y control del mesh
-    }
-
-    /**
-     * Reensambla los chunks de un mensaje recibido hasta obtener el
-     * payload completo (el mismo que firmó/cifró el emisor).
-     */
-    private fun reassemblePayload(meshMessage: MeshMessage): ByteArray? {
-        val rawChunk = meshMessage.encryptedPayload ?: return null
-        if (rawChunk.size <= MessageChunker.CHUNK_OVERHEAD) {
-            Log.w(TAG, "Chunk demasiado pequeño para contener metadatos")
-            return null
-        }
-
-        // Cada chunk lleva [seqNum:1][totalChunks:1][reserved:1] por
-        // delante (MessageChunker). Con un solo chunk se elimina la
-        // cabecera de metadatos directamente; con varios se acumulan
-        // hasta completar el mensaje y se reensamblan en orden.
-        val chunkTotal = rawChunk[1].toInt() and 0xFF
-        return if (chunkTotal <= 1) {
-            MessageChunker.reassemble(listOf(rawChunk))
-        } else {
-            val key = ChunkKey(meshMessage.senderNodeId, meshMessage.timestamp)
-            val buffer = reassemblyBuffers.getOrPut(key) { java.util.TreeMap() }
-            if (reassemblyBuffers.size > MAX_REASSEMBLY_BUFFERS) {
-                val now = System.currentTimeMillis()
-                reassemblyBuffers.entries.removeIf { now - it.key.timestamp > REASSEMBLY_TTL_MS }
-            }
-            val seq = rawChunk[0].toInt() and 0xFF
-            synchronized(buffer) {
-                buffer[seq] = rawChunk
-                if (buffer.size < chunkTotal) null
-                else {
-                    val ordered = ArrayList(buffer.values)
-                    reassemblyBuffers.remove(key)
-                    MessageChunker.reassemble(ordered)
-                }
-            }
-        }
     }
 
     /**

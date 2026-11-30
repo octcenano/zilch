@@ -1,0 +1,55 @@
+name: Tests instrumentados (emulador)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ "main" ]
+  pull_request:
+
+jobs:
+  instrumented:
+    name: connectedDebugAndroidTest (API 34)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle (con caché)
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Permisos de ejecución para gradlew
+        run: chmod +x gradlew
+
+      - name: Compilar APK debug + APK de pruebas instrumentadas
+        run: >
+          ./gradlew :app-ui:assembleDebug :app-ui:assembleDebugAndroidTest
+          --no-daemon -Dorg.gradle.jvmargs="-Xmx2g"
+
+      - name: Ejecutar tests instrumentados en emulador Android
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          ram-size: 3072M
+          script: >
+            ./gradlew :app-ui:connectedDebugAndroidTest
+            --no-daemon -Dorg.gradle.jvmargs="-Xmx2g"
+
+      - name: Subir reportes de tests instrumentados
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: instrumented-test-reports
+          path: |
+            app-ui/build/reports/androidTests/
+            app-ui/build/outputs/androidTest-results/
+          if-no-files-found: ignore

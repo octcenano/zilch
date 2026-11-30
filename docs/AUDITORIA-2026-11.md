@@ -39,6 +39,7 @@
 | `build-apk.yml` | push (todas las ramas) + PR + manual | Tests de los 3 módulos con tests, lint, APK debug + release unsigned, artefactos descargables | ✅ Verde |
 | `red-team.yml` | push + PR + semanal | Suite adversarial (ble-mesh, crypto-engine, mail-engine) + resumen en Step Summary | ✅ Verde |
 | `stress-test.yml` | Nocturno 03:00 UTC + manual | Modo completo `ZILCH_STRESS_FULL=1` (200k–1M identidades, 500k mensajes) o rápido | ✅ Verde |
+| `instrumented-tests.yml` | push a main + PR + manual | Tests instrumentados (`connectedDebugAndroidTest`) en emulador Android API 34: arranque real de la app + SQLCipher real + verificación de cifrado en reposo | Nuevo (primera ejecución en este PR) |
 
 ---
 
@@ -281,14 +282,17 @@ Ejecutadas en sandbox (JDK 17, Android SDK, Gradle `--no-daemon`):
 
 ### Resultados de pruebas (esta iteración, sandbox)
 
-- `:ble-mesh:testDebugUnitTest` — **140 tests, 0 fallos** ✅
+- `:ble-mesh:testDebugUnitTest` — **165 tests, 0 fallos** ✅ (incl. `EndToEndProtocolTest`: 10 pruebas E2E de la tubería completa entre dos peers simulados con las clases de producción — cifrado+ratchet+firma+fragmentación+reensamblado; y 5 de ADPCM)
 - `:crypto-engine:test` — **88 tests, 0 fallos** ✅ (incl. GroupCryptoTest 12)
 - `:mail-engine:test` — **38 tests, 0 fallos** ✅
+- Tests instrumentados (emulador API 34 en CI): arranque real de la app, persistencia SQLCipher real y verificación de que el archivo de la DB en disco NO contiene texto en claro
+- **BUG REAL corregido gracias al test E2E**: el reensamblado de chunks usaba `(emisor, timestamp)` como clave de buffer — dos mensajes del mismo emisor creados en el mismo milisegundo (manifest + chunks de archivo en bucle) colisionaban y corrompían la entrega. Ahora usa `messageId` (único). El test de transferencia interrumpida lo demuestra.
 
 ### ESTADO HONESTO — lo que sigue PENDIENTE
 
 - Las pruebas multihop son **SIMULACIONES JVM de la lógica de enrutamiento**; sin pruebas en dispositivos Android físicos la mesh NO se considera terminada.
-- `TransportManager`/`PacketProtocol`/`FileTransferManager`/`GroupCrypto` están **implementados y probados a nivel lógico pero NO wireados a la malla BLE ni a la UI**.
+- `PacketProtocol`/`FileTransferManager`/`GroupCrypto`/`TransportManager` están **wireados a la malla BLE y a la UI** (sendFile real, grupos persistentes, selector con disponibilidad real); falta integrar los transportes físicos nuevos (Wi-Fi Direct, NFC, LoRa) al manager.
+- Sin pruebas de consumo de batería; la validación BLE física sigue pendiente.
 - Sin compilación instrumentada en hardware; sin pruebas de consumo de batería.
 
 ---

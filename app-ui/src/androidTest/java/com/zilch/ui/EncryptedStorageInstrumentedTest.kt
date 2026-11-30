@@ -1,0 +1,109 @@
+package com.zilch.ui
+
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import com.zilch.crypto.storage.EncryptedStorage
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import java.io.File
+
+/**
+ * Pruebas instrumentadas de persistencia: SQLCipher REAL sobre Android
+ * (no JVM), usando la base de datos que ZilchApp inicializa al arrancar.
+ *
+ * La última prueba es la importante: comprueba que el ARCHIVO de la
+ * base de datos en disco NO contiene el texto en claro de lo guardado.
+ * Eso demuestra el cifrado en reposo, no solo que la API funciona.
+ */
+@RunWith(AndroidJUnit4::class)
+class EncryptedStorageInstrumentedTest {
+
+    private fun uid(prefix: String) = "$prefix-${System.nanoTime()}"
+
+    private fun dbFile(): File {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        return File(context.filesDir, "zilch_encrypted.db")
+    }
+
+    @Test
+    fun mensajeDeChatSePersisteYSeLee() {
+        val id = uid("msg")
+        val peerId = uid("peer")
+        EncryptedStorage.storeChatMessage(
+            messageId = id,
+            peerNodeId = peerId,
+            content = "mensaje instrumentado ${uid("x")}",
+            isFromLocal = true,
+            timestampMs = System.currentTimeMillis()
+        )
+        val leido = EncryptedStorage.getAllChatMessages()[peerId]
+            ?.firstOrNull { it.messageId == id }
+        assertNotNull("El mensaje persistido debe poder leerse", leido)
+        assertTrue(leido!!.isFromLocal)
+    }
+
+    @Test
+    fun grupoSePersisteListaYBorra() {
+        val groupId = uid("grp")
+        val clave = ByteArray(32) { (it % 253).toByte() }
+        EncryptedStorage.storeGroup(groupId, "grupo-test", "admin-1", clave)
+
+        val leido = EncryptedStorage.getAllGroups().firstOrNull { it.groupId == groupId }
+        assertNotNull("El grupo persistido debe poder leerse", leido)
+        assertEquals("grupo-test", leido!!.name)
+        assertEquals("admin-1", leido.adminNodeId)
+        assertArrayEquals(clave, leido.groupKey)
+
+        EncryptedStorage.deleteGroup(groupId)
+        assertTrue(
+            "El grupo borrado no debe reaparecer",
+            EncryptedStorage.getAllGroups().none { it.groupId == groupId }
+        )
+    }
+
+    @Test
+    fun elArchivoDeLaBaseDeDatosNoContieneTextoEnClaro() {
+        val secreto = "SECRETO-EN-CLARO-${uid("s")}"
+        val id = uid("msg")
+        val peerId = uid("peer-claro")
+        EncryptedStorage.storeChatMessage(
+            messageId = id,
+            peerNodeId = peerId,
+            content = secreto,
+            isFromLocal = false,
+            timestampMs = System.currentTimeMillis()
+        )
+
+        val f = dbFile()
+        assertTrue("La DB cifrada debe existir", f.exists())
+        val bytesEnDisco = f.readBytes()
+        val wal = File(f.parentFile, "zilch_encrypted.db-wal")
+        val bytesWal = if (wal.exists()) wal.readBytes() else ByteArray(0)
+        val secretoBytes = secreto.toByteArray(Charsets.UTF_8)
+
+        fun contiene(haystack: ByteArray, needle: ByteArray): Boolean {
+            outer@ for (i in 0..haystack.size - needle.size) {
+                for (j in needle.indices) {
+                    if (haystack[i + j] != needle[j]) continue@outer
+                }
+                return true
+            }
+            return false
+        }
+
+        assertFalse(
+            "El texto en claro NO debe aparecer en el archivo de la DB",
+            contiene(bytesEnDisco, secretoBytes) || contiene(bytesWal, secretoBytes)
+        )
+
+        // El mismo secreto SÍ debe poder leerse por la API (persistencia correcta)
+        assertNotNull(
+            EncryptedStorage.getAllChatMessages()[peerId]?.firstOrNull { it.messageId == id }
+        )
+    }
+}
