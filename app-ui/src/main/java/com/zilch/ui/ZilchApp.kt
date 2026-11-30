@@ -53,7 +53,9 @@ class ZilchApp : Application() {
             EncryptedStorage.initialize(this, identity.seed)
             Log.i(TAG, "EncryptedStorage inicializado")
         } catch (e: Exception) {
-            Log.e(TAG, "Error al inicializar EncryptedStorage: ${e.message}")
+            // Stacktrace completo: e.message solo no permite diagnosticar
+            // fallos de SQLCipher observando logcat.
+            Log.e(TAG, "Error al inicializar EncryptedStorage", e)
         }
 
         Log.i(TAG, "Motores inicializados (Anonsurf + Crypto + BLE + Storage)")

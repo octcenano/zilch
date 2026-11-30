@@ -34,19 +34,20 @@ class EncryptedStorageInstrumentedTest {
     @Before
     fun asegurarBaseDeDatosOperativa() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        val operativa = try {
-            EncryptedStorage.getAllChatMessages()
-            true
-        } catch (e: Exception) {
-            false
-        }
-        if (!operativa) {
-            // La app dejó la DB rota o a medio inicializar: wipe y reinit
-            // limpios con semilla de prueba. Si SQLCipher falla de verdad,
-            // la excepción real salta aquí y el test la muestra.
+        // isInitialized() es la única comprobación fiable: los métodos de
+        // lectura devuelven vacío (no lanzan) cuando database == null, así
+        // que llamarlos no detecta el fallo de inicialización de la app.
+        if (!EncryptedStorage.isInitialized()) {
+            // La app dejó la DB sin inicializar o rota: wipe y reinit limpios
+            // con semilla de prueba. Si SQLCipher falla de verdad en Android,
+            // la excepción real salta aquí y el reporte del test la muestra.
             EncryptedStorage.forensicDestroy(context)
             EncryptedStorage.initialize(context, "semilla-instrumentada-zilch".toByteArray())
         }
+        assertTrue(
+            "EncryptedStorage debe quedar inicializado antes de cada test",
+            EncryptedStorage.isInitialized()
+        )
     }
 
     @Test

@@ -330,6 +330,9 @@ object EncryptedStorage {
 
     // ═══ Mensajes de chat (UI layer) ════════════════════════════════════
 
+    /** true si la base de datos está abierta y operativa */
+    fun isInitialized(): Boolean = database?.isOpen == true
+
     fun storeChatMessage(
         messageId: String,
         peerNodeId: String,
@@ -338,7 +341,9 @@ object EncryptedStorage {
         timestampMs: Long,
         status: String = "SENT"
     ) {
-        val db = database ?: return
+        // ESTRICTO: un store silencioso sería pérdida de datos sin aviso.
+        // Los call-sites ya capturan la excepción y la registran.
+        val db = database ?: throw IllegalStateException("DB no inicializada")
         db.execSQL(
             """INSERT OR REPLACE INTO chat_messages
                (message_id, peer_node_id, content, is_from_local, timestamp_ms, status)

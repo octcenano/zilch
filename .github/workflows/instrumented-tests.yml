@@ -46,9 +46,22 @@ jobs:
           arch: x86_64
           target: google_apis
           ram-size: 3072M
-          script: >
-            ./gradlew :app-ui:connectedDebugAndroidTest
-            --no-daemon -Dorg.gradle.jvmargs="-Xmx2g"
+          script: |
+            set +e
+            ./gradlew :app-ui:connectedDebugAndroidTest --stacktrace \
+              --no-daemon -Dorg.gradle.jvmargs="-Xmx2g"
+            exit_code=$?
+            # Capturar logcat SIEMPRE (éxito o fallo): es la única forma
+            # de diagnosticar errores de inicialización en el dispositivo.
+            adb logcat -d > logcat-zilch.txt || true
+            exit $exit_code
+
+      - name: Subir logcat del emulador
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: emulator-logcat
+          path: logcat-zilch.txt
 
       - name: Subir reportes de tests instrumentados
         if: always()
