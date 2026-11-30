@@ -71,9 +71,13 @@ object EncryptedStorage {
         )
 
         try {
-            db.execSQL("PRAGMA cipher_compatibility = 4")
-            db.execSQL("PRAGMA cipher_page_size = 4096")
-            db.execSQL("PRAGMA journal_mode=WAL")
+            // Los PRAGMA que devuelven filas (journal_mode devuelve el modo
+            // activo) NO se pueden ejecutar con execSQL() en Android:
+            // "Queries cannot be performed using execSQL(), use query()
+            // instead". Se consumen con rawQuery para aplicarlos igualmente.
+            db.rawQuery("PRAGMA cipher_compatibility = 4", null).use { it.moveToFirst() }
+            db.rawQuery("PRAGMA cipher_page_size = 4096", null).use { it.moveToFirst() }
+            db.rawQuery("PRAGMA journal_mode=WAL", null).use { it.moveToFirst() }
 
             createTables(db)
         } catch (e: Exception) {
