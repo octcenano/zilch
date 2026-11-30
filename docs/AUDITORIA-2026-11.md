@@ -39,7 +39,7 @@
 | `build-apk.yml` | push (todas las ramas) + PR + manual | Tests de los 3 módulos con tests, lint, APK debug + release unsigned, artefactos descargables | ✅ Verde |
 | `red-team.yml` | push + PR + semanal | Suite adversarial (ble-mesh, crypto-engine, mail-engine) + resumen en Step Summary | ✅ Verde |
 | `stress-test.yml` | Nocturno 03:00 UTC + manual | Modo completo `ZILCH_STRESS_FULL=1` (200k–1M identidades, 500k mensajes) o rápido | ✅ Verde |
-| `instrumented-tests.yml` | push a main + PR + manual | Tests instrumentados (`connectedDebugAndroidTest`) en emulador Android API 34: arranque real de la app + SQLCipher real + verificación de cifrado en reposo | Nuevo (primera ejecución en este PR) |
+| `instrumented-tests.yml` | push a main + PR + manual | Tests instrumentados (`connectedDebugAndroidTest`) en emulador Android API 34: arranque real de la app + SQLCipher real + verificación de cifrado en reposo | ✅ Verde (run 46381465496) |
 
 ---
 
@@ -285,12 +285,14 @@ Ejecutadas en sandbox (JDK 17, Android SDK, Gradle `--no-daemon`):
 - `:ble-mesh:testDebugUnitTest` — **165 tests, 0 fallos** ✅ (incl. `EndToEndProtocolTest`: 10 pruebas E2E de la tubería completa entre dos peers simulados con las clases de producción — cifrado+ratchet+firma+fragmentación+reensamblado; y 5 de ADPCM)
 - `:crypto-engine:test` — **88 tests, 0 fallos** ✅ (incl. GroupCryptoTest 12)
 - `:mail-engine:test` — **38 tests, 0 fallos** ✅
-- Tests instrumentados (emulador API 34 en CI): arranque real de la app, persistencia SQLCipher real y verificación de que el archivo de la DB en disco NO contiene texto en claro
+- Tests instrumentados (emulador API 34 en CI): **VERDES (run 46381465496)** ✅ — arranque real de la app en Android, persistencia SQLCipher real y verificación de que el archivo de la DB en disco NO contiene texto en claro
 - **BUG REAL corregido gracias al test E2E**: el reensamblado de chunks usaba `(emisor, timestamp)` como clave de buffer — dos mensajes del mismo emisor creados en el mismo milisegundo (manifest + chunks de archivo en bucle) colisionaban y corrompían la entrega. Ahora usa `messageId` (único). El test de transferencia interrumpida lo demuestra.
+- **BUG REAL corregido gracias a los tests instrumentados**: `EncryptedStorage.initialize()` ejecutaba los PRAGMA con `execSQL()`; en SQLCipher/Android `PRAGMA journal_mode=WAL` devuelve filas y `execSQL()` lanza "Queries cannot be performed using execSQL()" — la DB quedaba abierta sin tablas ("no such table") o sin inicializar ("DB no inicializada"). Los 3 PRAGMA se aplican ahora via `rawQuery()` consumiendo la fila. Los tests JVM no podian detectarlo porque EncryptedStorage no se ejecuta en JVM. Ademas: `storeChatMessage` era silencioso con DB ausente (perdida de datos sin aviso) — ahora lanza como `storeGroup`; y `createTables` opera sobre la instancia local durante `initialize()`.
 
 ### ESTADO HONESTO — lo que sigue PENDIENTE
 
 - Las pruebas multihop son **SIMULACIONES JVM de la lógica de enrutamiento**; sin pruebas en dispositivos Android físicos la mesh NO se considera terminada.
+- Los tests instrumentados (CI, emulador API 34) cubren arranque de app + SQLCipher real + cifrado en reposo; NO ejercitan radio BLE ni mesh multihop en dispositivos físicos.
 - `PacketProtocol`/`FileTransferManager`/`GroupCrypto`/`TransportManager` están **wireados a la malla BLE y a la UI** (sendFile real, grupos persistentes, selector con disponibilidad real); falta integrar los transportes físicos nuevos (Wi-Fi Direct, NFC, LoRa) al manager.
 - Sin pruebas de consumo de batería; la validación BLE física sigue pendiente.
 - Sin compilación instrumentada en hardware; sin pruebas de consumo de batería.
