@@ -31,7 +31,7 @@ import java.security.SecureRandom
  * - La DB se almacena en getFilesDir() (privado a la app)
  * - La SRK nunca se escribe en claro en disco
  * - Al panic: wipe de archivos + SRK + wipe de passphrase en RAM
- * - WAL mode para rendimiento
+ * - journal_mode DELETE (la capa Java de SQLCipher no soporta bien WAL)
  * - Sin external storage NUNCA
  */
 object EncryptedStorage {
@@ -95,7 +95,12 @@ object EncryptedStorage {
                 // instead". Se consumen con rawQuery para aplicarlos igualmente.
                 db.rawQuery("PRAGMA cipher_compatibility = 4", null).use { it.moveToFirst() }
                 db.rawQuery("PRAGMA cipher_page_size = 4096", null).use { it.moveToFirst() }
-                db.rawQuery("PRAGMA journal_mode=WAL", null).use { it.moveToFirst() }
+                // journal_mode DELETE (rollback journal, el modo por defecto):
+                // la capa Java de net.sqlcipher es de una sola conexión y no
+                // soporta bien WAL — reabrir una DB existente en WAL tras
+                // close() fallaba con "out of memory". DELETE es robusto y
+                // evita los archivos -wal/-shm auxiliares.
+                db.rawQuery("PRAGMA journal_mode=DELETE", null).use { it.moveToFirst() }
 
                 createTables(db)
             } catch (e: Exception) {
