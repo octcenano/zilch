@@ -29,7 +29,8 @@ class EncryptedStorageInstrumentedTest {
 
     private fun dbFile(): File {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        return File(context.filesDir, "zilch_encrypted.db")
+        // Misma ubicación que usa SQLiteOpenHelper dentro de EncryptedStorage
+        return context.getDatabasePath("zilch_encrypted.db")
     }
 
     @Before

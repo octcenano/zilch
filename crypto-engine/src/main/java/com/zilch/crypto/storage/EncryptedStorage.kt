@@ -508,13 +508,24 @@ object EncryptedStorage {
             passphraseBytes?.fill(0)
             passphraseBytes = null
 
-            // 3. Sobreescribir archivos de DB
-            val dbFile = File(context.filesDir, DB_NAME)
-            val dbWal = File(context.filesDir, "$DB_NAME-wal")
-            val dbShm = File(context.filesDir, "$DB_NAME-shm")
-            val dbJournal = File(context.filesDir, "$DB_NAME-journal")
+            // 3. Sobreescribir archivos de DB. La DB vive en la ubicación
+            //    canónica de Android (getDatabasePath → databases/), que es
+            //    la que usa SQLiteOpenHelper. Se borra también la ubicación
+            //    legacy filesDir/ por si queda una BD de un alpha anterior.
+            val base = context.getDatabasePath(DB_NAME).parentFile
+            val legacy = context.filesDir
+            val candidatos = listOfNotNull(
+                File(base, DB_NAME),
+                File(base, "$DB_NAME-wal"),
+                File(base, "$DB_NAME-shm"),
+                File(base, "$DB_NAME-journal"),
+                File(legacy, DB_NAME),
+                File(legacy, "$DB_NAME-wal"),
+                File(legacy, "$DB_NAME-shm"),
+                File(legacy, "$DB_NAME-journal")
+            )
 
-            listOf(dbFile, dbWal, dbShm, dbJournal).forEach { file ->
+            candidatos.forEach { file ->
                 if (file.exists()) {
                     // Sobreescribir con random bytes 3 veces
                     repeat(3) {
