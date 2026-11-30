@@ -48,8 +48,7 @@ jobs:
           ram-size: 3072M
           script: |
             set +e
-            ./gradlew :app-ui:connectedDebugAndroidTest --stacktrace \
-              --no-daemon -Dorg.gradle.jvmargs="-Xmx2g"
+            ./gradlew :app-ui:connectedDebugAndroidTest --stacktrace --no-daemon -Dorg.gradle.jvmargs="-Xmx2g"
             exit_code=$?
             # Capturar logcat SIEMPRE (éxito o fallo): es la única forma
             # de diagnosticar errores de inicialización en el dispositivo.
