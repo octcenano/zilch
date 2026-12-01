@@ -319,10 +319,16 @@ Ejecutadas en sandbox (JDK 17, Android SDK, Gradle `--no-daemon`):
 
 ### Estado tras esta iteración (sandbox, JDK 17 + SDK 34)
 
-- `:ble-mesh:testDebugUnitTest` — **155 tests, 0 fallos** (incluye los 4 nuevos de grupos) ✅
-- `:crypto-engine:testDebugUnitTest` — **44 tests, 0 fallos** ✅
+- `:ble-mesh:testDebugUnitTest` — **159 tests, 0 fallos** (4 nuevos de grupos + 4 vectores RFC/cruzados) ✅
+- `:crypto-engine:testDebugUnitTest` — **53 tests, 0 fallos** (6 de SecureMemory + 3 vectores RFC 7748 nuevos) ✅
 - `:mail-engine:test` — **38 tests, 0 fallos** ✅
 - `:app-ui:compileDebugKotlin` + `assembleDebug` de ble-mesh y crypto-engine — OK ✅
+
+### P-12 · COBERTURA · crypto-engine y vigilancia P-07
+
+- `SecureMemoryTest` (6 tests): borrado de material sensible, copia independiente, aleatoriedad criptográfica. `SecureMemory` no tenía ninguna prueba.
+- `X25519Rfc7748VectorTest` (crypto-engine) y `X25519CrossModuleTest` (ble-mesh): los DOS módulos se verifican ahora contra los vectores oficiales RFC 7748 §6.1 y entre sí para el mismo par de escalares. Si las dos implementaciones X25519 divergen, la suite falla — mecanismo de vigilancia de la duplicación (P-07) que estaba pendiente.
+- Hallazgo del proceso: una primera versión del test usó vectores de un draft antiguo (no los del RFC §6.1); verificación cruzada con OpenSSL/Python confirmó que BouncyCastle 1.78 es correcto y que el error estaba en el vector de referencia, no en la primitiva.
 
 PENDIENTE (no verificado aquí): tests instrumentados en emulador (CI) y validación en dispositivos físicos; la corrección de grupos necesita CI verde para considerarse VERIFICADA de extremo a extremo.
 
