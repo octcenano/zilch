@@ -147,7 +147,7 @@ Estado completo, vulnerabilidades corregidas y pendientes: **[docs/AUDITORIA-202
 
 1. **Zero Knowledge** — Los datos viajan cifrados en memoria, nunca tocan el disco sin cifrar
 2. **Confidencialidad ECDH** — Las claves de sesión nacen de un secreto Diffie-Hellman X25519 que nunca viaja por el aire
-3. **Forward Secrecy** — Objetivo (Fase 2 del roadmap); SessionKeyRatchet existe pero aún no está conectado
+3. **Forward Secrecy** — Ratchet simétrico por mensaje (`SessionRatchet`) en sesiones QR v2; DH ratchet post-compromiso pendiente (Fase 2 del roadmap)
 3. **Defense in Depth** — Kill Switch + interceptor + health check + verificación de IP
 4. **Memory Sanitization** — Claves y buffers sensibles se limpian tras uso
 5. **Identity Rotation** — Identidades efímeras con auto-regeneración
@@ -161,7 +161,7 @@ Estado completo, vulnerabilidades corregidas y pendientes: **[docs/AUDITORIA-202
 - **Inyección de cabeceras SMTP/IMAP** → Saneado de Subject y quoting de argumentos
 - **Credenciales en disco** → Contraseñas como CharArray en memoria con wipe()
 - **Cleartext email** → TLS obligatorio; se aborta si el servidor no ofrece STARTTLS
-- **Key Compromise** → SessionKeyRatchet (experimental); rotación de identidad manual hoy
+- **Key Compromise** → Forward secrecy por mensaje vía ratchet simétrico (QR v2); rotación de identidad manual hoy
 - **DDoS P2P** → Proof-of-Work en cabeceras mesh
 - **RAM Dump** → Memory sanitization con Arrays.fill
 - **Forensic Analysis** → Botón de pánico con wipe + corrupt DB + exitProcess
@@ -282,7 +282,7 @@ zilch/
 │   │   ├── scanning/              BLE scanning
 │   │   ├── gatt/                  GATT Server + Client
 │   │   ├── mesh/                  Mesh Router + PeerNode
-│   │   ├── encryption/            MeshEncryptor + SessionKeyRatchet
+│   │   ├── encryption/            MeshEncryptor + SessionRatchet
 │   │   ├── message/               MeshMessage + MessageChunker
 │   │   ├── session/               NearbyChatSession
 │   │   ├── voice/                 BleVoiceCall (AudioRecord/Track + AES-GCM)

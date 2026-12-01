@@ -40,7 +40,7 @@ class GroupManagerTest {
         val (carolPriv, carolPub) = x25519Pair(3)
 
         val (group, wraps) = admin.createGroup(
-            "g1", "equipo", "admin", adminPriv,
+            "g1", "equipo", "admin", adminPriv, adminPub,
             mapOf("bob" to bobPub, "carol" to carolPub)
         )!!
         assertEquals(2, wraps.size)
@@ -67,7 +67,7 @@ class GroupManagerTest {
         val (bobPriv, bobPub) = x25519Pair(2)
         val (malloryPriv, malloryPub) = x25519Pair(99)
 
-        val (group, wraps) = admin.createGroup("g1", "equipo", "admin", adminPriv, mapOf("bob" to bobPub))!!
+        val (group, wraps) = admin.createGroup("g1", "equipo", "admin", adminPriv, adminPub, mapOf("bob" to bobPub))!!
 
         val mallory = GroupManager()
         assertFalse(mallory.acceptKeyWrap("g1", wraps["bob"]!!, bobPub, "admin", malloryPriv))
@@ -84,7 +84,7 @@ class GroupManagerTest {
         val (bobPriv, bobPub) = x25519Pair(2)
         val (evilPriv, evilPub) = x25519Pair(66)
 
-        val (group, wraps) = admin.createGroup("g1", "equipo", "admin", adminPriv, mapOf("bob" to bobPub))!!
+        val (group, wraps) = admin.createGroup("g1", "equipo", "admin", adminPriv, adminPub, mapOf("bob" to bobPub))!!
 
         // Un MITM sustituye la clave pública del admin por la suya:
         // el ECDH del receptor da otra KEK y el GCM falla
@@ -104,7 +104,7 @@ class GroupManagerTest {
         val (bobPriv, bobPub) = x25519Pair(2)
         val (carolPriv, carolPub) = x25519Pair(3)
 
-        val (group, wraps) = admin.createGroup("g1", "equipo", "admin", adminPriv, mapOf("bob" to bobPub, "carol" to carolPub))!!
+        val (group, wraps) = admin.createGroup("g1", "equipo", "admin", adminPriv, adminPub, mapOf("bob" to bobPub, "carol" to carolPub))!!
         val bob = GroupManager()
         bob.acceptKeyWrap("g1", wraps["bob"]!!, adminPub, "admin", bobPriv)
         val carol = GroupManager()
@@ -125,7 +125,7 @@ class GroupManagerTest {
         val (adminPriv, adminPub) = x25519Pair(1)
         val (bobPriv, bobPub) = x25519Pair(2)
         val (carolPriv, carolPub) = x25519Pair(3)
-        val (group, wraps) = admin.createGroup("g1", "equipo", "admin", adminPriv, mapOf("bob" to bobPub, "carol" to carolPub))!!
+        val (group, wraps) = admin.createGroup("g1", "equipo", "admin", adminPriv, adminPub, mapOf("bob" to bobPub, "carol" to carolPub))!!
 
         val bob = GroupManager()
         bob.acceptKeyWrap("g1", wraps["bob"]!!, adminPub, "admin", bobPriv)
@@ -147,7 +147,7 @@ class GroupManagerTest {
         val admin = GroupManager()
         val (adminPriv, adminPub) = x25519Pair(1)
         val (bobPriv, bobPub) = x25519Pair(2)
-        val (group, wraps) = admin.createGroup("g1", "equipo", "admin", adminPriv, mapOf("bob" to bobPub))!!
+        val (group, wraps) = admin.createGroup("g1", "equipo", "admin", adminPriv, adminPub, mapOf("bob" to bobPub))!!
         val bob = GroupManager()
         bob.acceptKeyWrap("g1", wraps["bob"]!!, adminPub, "admin", bobPriv)
 
@@ -166,7 +166,7 @@ class GroupManagerTest {
         val (adminPriv, adminPub) = x25519Pair(1)
         val (bobPriv, bobPub) = x25519Pair(2)
         val (carolPriv, carolPub) = x25519Pair(3)
-        val (group, wraps) = admin.createGroup("g1", "equipo", "admin", adminPriv, mapOf("bob" to bobPub, "carol" to carolPub))!!
+        val (group, wraps) = admin.createGroup("g1", "equipo", "admin", adminPriv, adminPub, mapOf("bob" to bobPub, "carol" to carolPub))!!
 
         val bob = GroupManager()
         bob.acceptKeyWrap("g1", wraps["bob"]!!, adminPub, "admin", bobPriv)
@@ -192,7 +192,7 @@ class GroupManagerTest {
         val (adminPriv, adminPub) = x25519Pair(1)
         val (bobPriv, bobPub) = x25519Pair(2)
         val (malloryPriv, malloryPub) = x25519Pair(9)
-        val (group, wraps) = admin.createGroup("g1", "equipo", "admin", adminPriv, mapOf("bob" to bobPub))!!
+        val (group, wraps) = admin.createGroup("g1", "equipo", "admin", adminPriv, adminPub, mapOf("bob" to bobPub))!!
         val bob = GroupManager()
         bob.acceptKeyWrap("g1", wraps["bob"]!!, adminPub, "admin", bobPriv)
 
@@ -203,19 +203,66 @@ class GroupManagerTest {
     }
 
     @Test
+    fun `un firmante legitimo no puede inyectar la clave de grupo de un grupo ajeno`() {
+        val admin = GroupManager()
+        val (adminPriv, adminPub) = x25519Pair(1)
+        val (bobPriv, bobPub) = x25519Pair(2)
+        val (malloryPriv, malloryPub) = x25519Pair(9)
+        admin.createGroup("g1", "equipo", "admin", adminPriv, adminPub, mapOf("bob" to bobPub))!!
+        val bob = GroupManager()
+        bob.acceptKeyWrap("g1", admin.createGroup("g1", "equipo", "admin", adminPriv, adminPub, mapOf("bob" to bobPub))!!.second["bob"]!!, adminPub, "admin", bobPriv)
+
+        // Mallory es un contacto verificado (firma Ed25519 válida) que
+        // suplanta el nodeId del admin y aporta su PROPIA clave X25519:
+        // sin comparación contra el ancla almacenada, sustituiría la clave
+        val forgedKey = ByteArray(32) { 9 }
+        val fakeWrap = com.zilch.crypto.group.GroupCrypto.wrapGroupKeyFor(forgedKey, "g1", malloryPriv, bobPub)!!
+        assertFalse(bob.acceptKeyWrap("g1", fakeWrap, malloryPub, "admin", bobPriv))
+    }
+
+    @Test
+    fun `grupo restaurado sin ancla X25519 fija el ancla con el primer wrap verificado`() {
+        val admin = GroupManager()
+        val (adminPriv, adminPub) = x25519Pair(1)
+        val (bobPriv, bobPub) = x25519Pair(2)
+        val (malloryPriv, malloryPub) = x25519Pair(9)
+        val wraps = admin.createGroup("g1", "equipo", "admin", adminPriv, adminPub, mapOf("bob" to bobPub))!!.second
+
+        val restored = GroupManager()
+        restored.importGroupKey("g1", "equipo", "admin", admin.exportGroupKey("g1")!!)
+
+        val rotated = admin.rotateKey("g1", adminPriv, mapOf("bob" to bobPub))!!
+        assertTrue(restored.acceptKeyWrap("g1", rotated["bob"]!!, adminPub, "admin", bobPriv))
+
+        // A partir del ancla fijada, un wrap con otra clave X25519 se rechaza
+        val forgedKey = ByteArray(32) { 3 }
+        val fakeWrap = com.zilch.crypto.group.GroupCrypto.wrapGroupKeyFor(forgedKey, "g1", malloryPriv, bobPub)!!
+        assertFalse(restored.acceptKeyWrap("g1", fakeWrap, malloryPub, "admin", bobPriv))
+    }
+
+    @Test
+    fun `createGroup rechaza una clave publica de admin malformada`() {
+        val admin = GroupManager()
+        val (adminPriv, _) = x25519Pair(1)
+        val (bobPriv, bobPub) = x25519Pair(2)
+        assertNull(admin.createGroup("g1", "a", "admin", adminPriv, ByteArray(0), mapOf("bob" to bobPub)))
+        assertNull(admin.createGroup("g1", "a", "admin", adminPriv, ByteArray(31), mapOf("bob" to bobPub)))
+    }
+
+    @Test
     fun `límites de grupos y miembros`() {
         val admin = GroupManager(maxGroups = 2, maxMembers = 3)
-        val (adminPriv, _) = x25519Pair(1)
+        val (adminPriv, adminPub) = x25519Pair(1)
         val pubs = (1..4).associate { i ->
             val (priv, pub) = x25519Pair(i.toLong() + 100)
             "n$i" to pub
         }
 
-        assertNotNull(admin.createGroup("g1", "a", "admin", adminPriv, pubs.keys.take(3).associate { it to pubs[it]!! }))
-        assertNotNull(admin.createGroup("g2", "b", "admin", adminPriv, mapOf("n1" to pubs["n1"]!!)))
-        assertNull(admin.createGroup("g3", "c", "admin", adminPriv, mapOf("n1" to pubs["n1"]!!)))
+        assertNotNull(admin.createGroup("g1", "a", "admin", adminPriv, adminPub, pubs.keys.take(3).associate { it to pubs[it]!! }))
+        assertNotNull(admin.createGroup("g2", "b", "admin", adminPriv, adminPub, mapOf("n1" to pubs["n1"]!!)))
+        assertNull(admin.createGroup("g3", "c", "admin", adminPriv, adminPub, mapOf("n1" to pubs["n1"]!!)))
 
-        assertNull(admin.createGroup("g0", "demasiados", "admin", adminPriv, pubs))
+        assertNull(admin.createGroup("g0", "demasiados", "admin", adminPriv, adminPub, pubs))
     }
 
     @Test
@@ -223,7 +270,7 @@ class GroupManagerTest {
         val admin = GroupManager()
         val (adminPriv, adminPub) = x25519Pair(1)
         val (bobPriv, bobPub) = x25519Pair(2)
-        admin.createGroup("g1", "a", "admin", adminPriv, mapOf("bob" to bobPub))
+        admin.createGroup("g1", "a", "admin", adminPriv, adminPub, mapOf("bob" to bobPub))
         admin.destroyAll()
         assertNull(admin.exportGroupKey("g1"))
         assertTrue(admin.groupIds.isEmpty())

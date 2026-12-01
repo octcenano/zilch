@@ -134,6 +134,10 @@ class BleMeshEngine private constructor(private val context: Context) {
     @Volatile
     private var myX25519PrivateKeyBytes: ByteArray? = null
 
+    /** Clave pública X25519 local (derivada de la privada al arrancar) */
+    @Volatile
+    private var myX25519PublicKeyBytes: ByteArray = ByteArray(0)
+
     /** Clave privada Ed25519 local para firmar mensajes salientes */
     @Volatile
     private var mySigningPrivateKeyBytes: ByteArray? = null
@@ -202,6 +206,9 @@ class BleMeshEngine private constructor(private val context: Context) {
         myNodeId = nodeId
         myPublicKeyBytes = publicKeyBytes
         myX25519PrivateKeyBytes = x25519PrivateKeyBytes
+        myX25519PublicKeyBytes = x25519PrivateKeyBytes
+            ?.let { com.zilch.blemesh.encryption.X25519Ecdh.publicKey(it) }
+            ?: ByteArray(0)
         mySigningPrivateKeyBytes = signingPrivateKeyBytes
 
         engineScope = CoroutineScope(scope.coroutineContext + SupervisorJob())
@@ -484,7 +491,7 @@ class BleMeshEngine private constructor(private val context: Context) {
             throw BleMeshException.EncryptionError("Ningún miembro tiene clave X25519 (QR v1 no soporta grupos)")
         }
 
-        val created = groupManager.createGroup(groupId, name, myNodeId, adminPriv, pubs)
+        val created = groupManager.createGroup(groupId, name, myNodeId, adminPriv, myX25519PublicKeyBytes, pubs)
             ?: throw BleMeshException.EncryptionError("No se pudo crear el grupo (límites o argumentos)")
         val wraps = created.second
 
@@ -1152,10 +1159,15 @@ class BleMeshEngine private constructor(private val context: Context) {
             Log.w(TAG, "Mensaje de grupo sin firma — descartado")
             return
         }
+        // El remitente debe ser un contacto verificado por QR: sin clave
+        // pública Ed25519 no hay verificación posible y el mensaje se
+        // rechaza (no se procesa tráfico de grupo de nodos desconocidos).
         val senderPub = knownPeers[senderNodeId]?.publicKeyBytes
-        if (senderPub != null &&
-            !MessageSigner.verify(meshMessage.copy(encryptedPayload = payload), senderPub)
-        ) {
+        if (senderPub == null) {
+            Log.w(TAG, "Mensaje de grupo de nodo no verificado — descartado")
+            return
+        }
+        if (!MessageSigner.verify(meshMessage.copy(encryptedPayload = payload), senderPub)) {
             Log.w(TAG, "Firma de grupo inválida — mensaje descartado")
             return
         }

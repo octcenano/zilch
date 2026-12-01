@@ -42,7 +42,7 @@ class GroupManager(
         val name: String,
         val adminNodeId: String,
         /** Clave pública X25519 del admin (para validar wraps futuros) */
-        val adminX25519PublicKey: ByteArray,
+        internal var adminX25519PublicKey: ByteArray,
         /** Miembros conocidos (nodeIds) */
         val members: MutableSet<String>,
         internal var key: ByteArray
@@ -83,10 +83,12 @@ class GroupManager(
         name: String,
         adminNodeId: String,
         adminX25519PrivateKey: ByteArray,
+        adminX25519PublicKey: ByteArray,
         memberX25519Pubs: Map<String, ByteArray>
     ): Pair<Group, Map<String, ByteArray>>? {
         if (groupId.isBlank() || groupId.length > MAX_GROUP_ID_LEN) return null
         if (name.isBlank() || name.length > MAX_GROUP_NAME_LEN) return null
+        if (adminX25519PublicKey.size != 32) return null
         if (memberX25519Pubs.isEmpty() || memberX25519Pubs.size > maxMembers) return null
 
         return synchronized(this) {
@@ -103,7 +105,7 @@ class GroupManager(
                 groupId = groupId,
                 name = name,
                 adminNodeId = adminNodeId,
-                adminX25519PublicKey = ByteArray(0),
+                adminX25519PublicKey = adminX25519PublicKey.copyOf(),
                 members = memberX25519Pubs.keys.toMutableSet(),
                 key = key
             )
@@ -175,7 +177,19 @@ class GroupManager(
             val existing = groups[groupId]
             if (existing != null) {
                 // Reemplazo de clave (rotación): el admin debe coincidir
+                // en identidad Y en clave X25519. Comparar la clave pública
+                // X25519 almacenada impide que un contacto firmante legítimo
+                // (firma Ed25519 válida, pero clave X25519 propia) reemplace
+                // la clave de grupo de un grupo administrado por otro nodo.
+                // Clave almacenada vacía = grupo restaurado de persistencia
+                // sin ancla X25519 (importGroupKey): se fija al primer wrap
+                // verificado y se exige a partir de entonces.
                 if (existing.adminNodeId != senderAdminNodeId) return false
+                if (existing.adminX25519PublicKey.isEmpty()) {
+                    existing.adminX25519PublicKey = adminX25519PublicKey.copyOf()
+                } else if (!existing.adminX25519PublicKey.contentEquals(adminX25519PublicKey)) {
+                    return false
+                }
                 existing.key.fill(0, 0, existing.key.size)
                 existing.key = key
             } else {

@@ -14,6 +14,14 @@ internal object X25519Ecdh {
 
     const val KEY_SIZE = 32
 
+    /** Clave pública X25519 derivada de la privada (punto base RFC 7748 §6.1) */
+    fun publicKey(privateKey: ByteArray): ByteArray? {
+        if (privateKey.size != KEY_SIZE) return null
+        val publicKey = ByteArray(KEY_SIZE)
+        X25519.generatePublicKey(privateKey, 0, publicKey, 0)
+        return publicKey
+    }
+
     /** Secreto compartido de 32 bytes, o null si la salida es all-zero */
     fun agreement(privateKey: ByteArray, peerPublicKey: ByteArray): ByteArray? {
         if (privateKey.size != KEY_SIZE || peerPublicKey.size != KEY_SIZE) return null

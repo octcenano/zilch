@@ -302,4 +302,30 @@ Ejecutadas en sandbox (JDK 17, Android SDK, Gradle `--no-daemon`):
 
 ---
 
+## 4. ITERACIÓN DICIEMBRE 2026 — GRUPOS, RATCHET Y REVISIÓN DE SUPERFICIE
+
+### P-10 · ALTO · `GroupManager.acceptKeyWrap` — inyección de clave de grupo
+
+- **Causa:** al recibir un GROUP_KEY_WRAP para un grupo YA conocido solo se comparaba el nodeId del admin en la cabecera mesh (suplantable). La clave pública X25519 del admin que llega en el sobre NUNCA se comparaba contra la almacenada; de hecho `createGroup` almacenaba `ByteArray(0)` como ancla.
+- **Consecuencia:** un contacto verificado (firma Ed25519 válida) podía sustituir la clave de grupo de un grupo ajeno: firmaba su GROUP_KEY_WRAP, aportaba su PROPIA clave X25519 en el sobre (el unwrap tiene éxito porque el ECDH se hace con la clave del sobre) y a partir de ahí conocía la clave de grupo de un grupo que no administra.
+- **Solución:** `createGroup` exige y almacena la clave pública X25519 del admin (el engine la deriva de su privada con `X25519Ecdh.publicKey`). `acceptKeyWrap` compara el sobre contra el ancla almacenada en cada rotación; los grupos restaurados de persistencia (`importGroupKey`, sin ancla) la fijan con el primer wrap verificado y la exigen después. Adicionalmente `handleGroupPayload` RECHAZA (ya no omite) mensajes de grupo de nodos sin clave pública verificada por QR.
+- **Prueba:** `GroupManagerTest` — `un firmante legitimo no puede inyectar la clave de grupo de un grupo ajeno`, `grupo restaurado sin ancla X25519 fija el ancla con el primer wrap verificado`, `createGroup rechaza una clave publica de admin malformada`.
+
+### P-11 · BAJO · `SessionKeyRatchet` — código muerto eliminado
+
+- **Causa:** la clase (~370 líneas) no se instancia en ningún flujo (el engine usa `SessionRatchet`, conectado al envío y a la recepción); su documentación se presentaba como "Double Ratchet" y confundía la superficie criptográfica auditada.
+- **Solución:** clase y test eliminados. El ratchet real de la malla es `SessionRatchet` (cadena hash simétrica, forward secrecy hacia el pasado, conectado a TEXT/FILE y a grupos vía ECDH). El DH ratchet post-compromiso sigue PENDIENTE y se documenta como tal.
+- **Prueba:** suite completa en verde tras la eliminación; sin referencias restantes en código.
+
+### Estado tras esta iteración (sandbox, JDK 17 + SDK 34)
+
+- `:ble-mesh:testDebugUnitTest` — **155 tests, 0 fallos** (incluye los 4 nuevos de grupos) ✅
+- `:crypto-engine:testDebugUnitTest` — **44 tests, 0 fallos** ✅
+- `:mail-engine:test` — **38 tests, 0 fallos** ✅
+- `:app-ui:compileDebugKotlin` + `assembleDebug` de ble-mesh y crypto-engine — OK ✅
+
+PENDIENTE (no verificado aquí): tests instrumentados en emulador (CI) y validación en dispositivos físicos; la corrección de grupos necesita CI verde para considerarse VERIFICADA de extremo a extremo.
+
+---
+
 *Documento vivo: se actualizará con cada fase completada.*
