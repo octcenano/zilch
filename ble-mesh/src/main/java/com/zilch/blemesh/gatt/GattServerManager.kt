@@ -1,5 +1,6 @@
 package com.zilch.blemesh.gatt
 
+import android.annotation.SuppressLint
 import android.bluetooth.*
 import android.content.Context
 import android.util.Log
@@ -46,6 +47,7 @@ import kotlinx.coroutines.flow.asStateFlow
  * - Cada conexión se registra para prevenir abuso
  * - Se limita el número de conexiones simultáneas
  */
+@SuppressLint("MissingPermission")
 class GattServerManager(private val context: Context) {
 
     companion object {

@@ -45,6 +45,7 @@ data class NavItem(
 val bottomNavItems = listOf(
     NavItem("chats", "Chats", Icons.AutoMirrored.Filled.Chat),
     NavItem("groups", "Grupos", Icons.Default.People),
+    NavItem("mail", "Correo", Icons.Default.Email),
     NavItem("settings", "Ajustes", Icons.Default.Settings),
 )
 

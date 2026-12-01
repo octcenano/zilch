@@ -13,6 +13,9 @@ object Routes {
     /** Bandeja de correos .onion — Mensajes asíncronos por Tor */
     const val INBOX = "inbox"
 
+    /** Correo — Cuenta de correo real enviada/recibida por Tor */
+    const val MAIL = "mail"
+
     /** Ajustes — fingerprint, Tor, almacenamiento */
     const val SETTINGS = "settings"
 

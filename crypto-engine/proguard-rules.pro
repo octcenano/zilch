@@ -52,3 +52,6 @@
 # ZXing
 -keep class com.google.zxing.** { *; }
 -dontwarn com.google.zxing.**
+
+# Concatenación de strings de Kotlin con invokedynamic (JDK 9+)
+-dontwarn java.lang.invoke.StringConcatFactory

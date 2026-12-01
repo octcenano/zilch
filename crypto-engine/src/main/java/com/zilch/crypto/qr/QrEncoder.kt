@@ -97,10 +97,15 @@ object QrEncoder {
         val now = System.currentTimeMillis()
         val expiration = now + CryptoConfig.QR_TTL_MS
 
+        // Clave pública X25519 — firmada junto al resto del payload:
+        // permite ECDH real entre los dos peers (ver X25519Exchange).
+        val x25519PubB64 = Base64.getEncoder().encodeToString(identity.x25519PublicKeyBytes)
+
         // ═══ Construir el payload sin firma ═══
         val payloadJson = JSONObject().apply {
             put("v", CryptoConfig.QR_PROTOCOL_VERSION)
             put("pk", identity.publicKeyBase64())
+            put("xk", x25519PubB64)
             put("addr", temporaryAddress)
             put("ts", now)
             put("exp", expiration)
@@ -113,6 +118,7 @@ object QrEncoder {
         val dataToSign = buildSignableString(
             version = CryptoConfig.QR_PROTOCOL_VERSION,
             publicKeyB64 = identity.publicKeyBase64(),
+            x25519PubB64 = x25519PubB64,
             address = temporaryAddress,
             timestamp = now,
             expiration = expiration
@@ -139,11 +145,16 @@ object QrEncoder {
     private fun buildSignableString(
         version: Int,
         publicKeyB64: String,
+        x25519PubB64: String,
         address: String,
         timestamp: Long,
         expiration: Long
     ): String {
-        return "zilch-qr|$version|$publicKeyB64|$address|$timestamp|$expiration"
+        return if (version >= 2) {
+            "zilch-qr|$version|$publicKeyB64|$x25519PubB64|$address|$timestamp|$expiration"
+        } else {
+            "zilch-qr|$version|$publicKeyB64|$address|$timestamp|$expiration"
+        }
     }
 
     /**

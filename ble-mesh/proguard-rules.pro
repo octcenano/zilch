@@ -43,3 +43,6 @@
 # Bouncy Castle
 -keep class org.bouncycastle.** { *; }
 -dontwarn org.bouncycastle.**
+
+# Concatenación de strings de Kotlin con invokedynamic (JDK 9+)
+-dontwarn java.lang.invoke.StringConcatFactory

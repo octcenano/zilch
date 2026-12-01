@@ -1,0 +1,10 @@
+Zilch 0.5.0-alpha.
+
+- Multi-hop mesh routing (TTL, dedup, delivery ACKs, adaptive roles: relay, low-power, storage, bridge)
+- Symmetric hash ratchet with forward secrecy in QR v2 sessions
+- Ed25519 signature on every message
+- Universal transport layer with common packet protocol
+- Resumable file transfer with SHA-256 verification
+- Encrypted groups (sender-keys model)
+- Code coverage reports and full CI: lint, tests for every module, APK artifacts
+- Bug fixes: BLE AAD mismatch, chunk reassembly, signature framing

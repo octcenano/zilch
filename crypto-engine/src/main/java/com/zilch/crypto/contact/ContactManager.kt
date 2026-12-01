@@ -73,6 +73,7 @@ class ContactManager {
             fingerprint = decodedQr.fingerprint,
             publicKey = decodedQr.publicKey,
             publicKeyBytes = decodedQr.publicKeyBytes,
+            x25519PublicKeyBytes = decodedQr.x25519PublicKeyBytes,
             addresses = mutableListOf(decodedQr.temporaryAddress)
         )
 

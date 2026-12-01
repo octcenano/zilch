@@ -1,5 +1,6 @@
 package com.zilch.blemesh.gatt
 
+import android.annotation.SuppressLint
 import android.bluetooth.*
 import android.bluetooth.le.ScanResult
 import android.content.Context
@@ -42,6 +43,7 @@ import kotlin.coroutines.suspendCoroutine
  * - Se timeout las conexiones que no completan el handshake
  * - Los errores de conexión se manejan sin exponer información
  */
+@SuppressLint("MissingPermission")
 class GattClientManager(private val context: Context) {
 
     companion object {
@@ -90,8 +92,17 @@ class GattClientManager(private val context: Context) {
      * @return Deferred que se completa cuando la conexión está lista
      */
     fun connectToDevice(scanResult: ScanResult): Deferred<Boolean> {
+        return connectToDevice(scanResult.device)
+    }
+
+    /**
+     * Conecta a un dispositivo BLE conocido.
+     *
+     * @param device Dispositivo remoto
+     * @return Deferred que se completa cuando la conexión está lista
+     */
+    fun connectToDevice(device: BluetoothDevice): Deferred<Boolean> {
         return CoroutineScope(Dispatchers.IO + SupervisorJob()).async {
-            val device = scanResult.device
             val address = device.address
 
             // Verificar límite de conexiones

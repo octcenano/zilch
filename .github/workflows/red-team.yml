@@ -1,0 +1,66 @@
+name: Red team — pruebas adversariales
+
+on:
+  push:
+    branches: [ "**" ]
+  pull_request:
+  schedule:
+    # Cada lunes a las 04:00 UTC
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+
+jobs:
+  red-team:
+    name: Ataques adversariales contra el protocolo
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle (con caché)
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Permisos de ejecución para gradlew
+        run: chmod +x gradlew
+
+      - name: Suite red team (BLE mesh)
+        run: ./gradlew :ble-mesh:testDebugUnitTest --tests "com.zilch.blemesh.redteam.*" --no-daemon
+
+      - name: Seguridad criptográfica (identidad y claves)
+        run: ./gradlew :crypto-engine:test --no-daemon
+
+      - name: Seguridad del cliente de correo
+        run: ./gradlew :mail-engine:test --no-daemon
+
+      - name: Resumen red team
+        if: always()
+        run: |
+          echo "## Red team — resultados" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "Vectores cubiertos:" >> $GITHUB_STEP_SUMMARY
+          echo "- Manipulación de ciphertext (bit flipping sistemático)" >> $GITHUB_STEP_SUMMARY
+          echo "- Fuzzing de payloads y cabeceras aleatorias (sin crash, sin descifrado)" >> $GITHUB_STEP_SUMMARY
+          echo "- Truncado de payloads" >> $GITHUB_STEP_SUMMARY
+          echo "- MITM: reescritura de emisor, destinatario y tipo (AAD)" >> $GITHUB_STEP_SUMMARY
+          echo "- Suplantación sin clave de sesión" >> $GITHUB_STEP_SUMMARY
+          echo "- Replay de mensajes exactos (deduplicación)" >> $GITHUB_STEP_SUMMARY
+          echo "- Cabeceras maliciosas (nodeIds gigantes, TTL extremos, tipos desconocidos)" >> $GITHUB_STEP_SUMMARY
+          echo "- Parsing resistente a OOM con longitudes controladas por el atacante" >> $GITHUB_STEP_SUMMARY
+
+      - name: Subir reportes (si falla)
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: red-team-reports
+          path: |
+            **/build/reports/tests/**
+            **/build/test-results/**
+          if-no-files-found: ignore

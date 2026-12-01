@@ -1,5 +1,6 @@
 package com.zilch.blemesh.mesh
 
+import android.annotation.SuppressLint
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGatt
 import java.util.concurrent.atomic.AtomicReference
@@ -23,6 +24,9 @@ data class PeerNode(
 
     /** Clave pública Ed25519 del peer (32 bytes) */
     val publicKeyBytes: ByteArray,
+
+    /** Clave pública X25519 del peer (32 bytes, QR v2) — para ECDH */
+    val x25519PublicKeyBytes: ByteArray? = null,
 
     /** Dirección BLE del dispositivo (MAC address) */
     val bleAddress: String,
@@ -87,6 +91,7 @@ data class PeerNode(
     /**
      * Libera la conexión GATT.
      */
+    @SuppressLint("MissingPermission")
     fun disconnect() {
         gattConnection.getAndSet(null)?.close()
         connectionState = ConnectionState.DISCONNECTED

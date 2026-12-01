@@ -2,6 +2,7 @@ package com.zilch.crypto.identity
 
 import com.zilch.crypto.config.CryptoConfig
 import com.zilch.crypto.hash.NodeIdentifier
+import com.zilch.crypto.keys.X25519Exchange
 import java.security.PrivateKey
 import java.security.PublicKey
 import java.util.Base64
@@ -70,6 +71,22 @@ data class EphemeralIdentity(
     /** Timestamp de expiración */
     val expiresAtMs: Long = createdAtMs + CryptoConfig.IDENTITY_TTL_MS
 ) {
+
+    /**
+     * Clave privada X25519 derivada de la semilla (RFC 7748) —
+     * nunca sale de la memoria. Ver X25519Exchange.
+     */
+    val x25519PrivateKeyBytes: ByteArray by lazy {
+        X25519Exchange.derivePrivateKeyFromSeed(seed)
+    }
+
+    /**
+     * Clave pública X25519 — viaja FIRMADA en el QR v2 (campo "xk").
+     * NO puede derivarse de la clave pública Ed25519.
+     */
+    val x25519PublicKeyBytes: ByteArray by lazy {
+        X25519Exchange.publicKeyFromPrivate(x25519PrivateKeyBytes)
+    }
 
     companion object {
         /**

@@ -1,0 +1,29 @@
+Zilch is an encrypted, decentralized messaging app designed for environments with heavy surveillance or no internet access.
+
+<h4>How it communicates</h4>
+
+• Bluetooth LE mesh networking: messages hop between nearby devices to reach their recipient, with no internet connection required
+• Store-and-forward: messages and files for temporarily offline recipients are kept encrypted by storage nodes and delivered later
+• Tor (SOCKS5) routing for global connectivity, with a kill switch that blocks any traffic outside Tor
+• Email as a transport relay (IMAP/SMTP over TLS) when no direct link exists
+• Automatic transport selection: BLE, Wi-Fi LAN/Direct, QR codes, NFC, ultrasonic (experimental), LoRa/Meshtastic (planned)
+
+<h4>Security model</h4>
+
+• End-to-end encryption with AES-256-GCM; key agreement over X25519 (RFC 7748)
+• Per-message symmetric hash ratchet providing forward secrecy in QR-paired sessions
+• Ed25519 (RFC 8032) signatures on every message: relays never hold keys or see content
+• Verbal fingerprint verification through QR exchange
+• Local database encrypted with SQLCipher
+• Replay protection, strict message size limits and rate limiting against flooding
+
+<h4>Privacy by design</h4>
+
+• No accounts, no phone number: identity is generated on the device
+• No Firebase, no Google Play Services, no analytics, no trackers
+• Forensic panic button with an honest, documented behaviour: it closes sessions, wipes the encrypted database and destroys in-memory keys (physical storage remanence is documented — we do not promise impossible guarantees)
+• Full source code available under the MIT license
+
+<h4>Status</h4>
+
+This is an early alpha (0.5.x). Multi-hop mesh routing, file transfer and group encryption are implemented and covered by unit tests, but have not yet been validated on physical multi-device testbeds. We state so honestly in the in-repo audit document (docs/AUDITORIA-2026-11.md).

@@ -34,7 +34,7 @@ import com.zilch.blemesh.config.BleConfig
 object MessageChunker {
 
     /** Overhead por chunk: 1 byte seqNum + 1 byte totalChunks + 1 byte reserved */
-    private const val CHUNK_OVERHEAD = 3
+    const val CHUNK_OVERHEAD = 3
 
     /**
      * Divide un mensaje en chunks que caben en el MTU BLE.

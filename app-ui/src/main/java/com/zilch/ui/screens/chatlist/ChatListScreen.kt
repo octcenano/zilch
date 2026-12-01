@@ -63,7 +63,8 @@ fun ChatListScreen(
     chats: List<ChatPreview>,
     onChatClick: (String) -> Unit,
     onScanQr: () -> Unit,
-    onShowQr: () -> Unit
+    onShowQr: () -> Unit,
+    pendingMessageCount: Int = 0
 ) {
     var fabExpanded by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
@@ -94,6 +95,35 @@ fun ChatListScreen(
                 titleContentColor = DarkPalette.onBackground
             )
         )
+
+        // ═══ MENSAJES EN COLA (store-and-forward) ═══
+        if (pendingMessageCount > 0) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                shape = RoundedCornerShape(12.dp),
+                color = DarkPalette.surfaceVariant
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        Icons.Filled.Shield,
+                        contentDescription = null,
+                        tint = DarkPalette.torChecking,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        "$pendingMessageCount mensaje(s) en cola esperando al peer",
+                        color = DarkPalette.onSurfaceVariant,
+                        fontSize = 12.sp
+                    )
+                }
+            }
+        }
 
         // ═══ BARRA DE BÚSQUEDA ═══
         if (isSearchActive || chats.isNotEmpty()) {

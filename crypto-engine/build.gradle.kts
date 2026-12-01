@@ -1,5 +1,6 @@
 plugins {
     id("com.android.library")
+    id("org.jetbrains.kotlinx.kover")
     id("org.jetbrains.kotlin.android")
 }
 
@@ -35,6 +36,12 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
+
+    testOptions {
+        unitTests {
+            isReturnDefaultValues = true
+        }
+    }
 }
 
 dependencies {
@@ -68,6 +75,9 @@ dependencies {
 
     // ═══ JSON — used by QrDecoder and QrEncoder ═══
     implementation("org.json:json:20231013")
+
+    // ═══ Testing ═══
+    testImplementation("junit:junit:4.13.2")
 
     // ═══ Testing ═══
     testImplementation("junit:junit:4.13.2")

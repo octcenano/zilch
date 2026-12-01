@@ -4,6 +4,9 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import android.util.Log
+import com.zilch.anonsurf.AnonsurfEngine
+import com.zilch.anonsurf.tor.TorManager
+import com.zilch.anonsurf.verification.TorIpVerifier
 import com.zilch.blemesh.BleMeshEngine
 import com.zilch.blemesh.mesh.PeerNode
 import com.zilch.crypto.CryptoEngine
@@ -15,6 +18,7 @@ import com.zilch.ui.screens.groups.GroupInfo
 import com.zilch.ui.screens.groups.GroupMessage
 import com.zilch.ui.screens.contacts.TrustedPerson
 import com.zilch.crypto.storage.EncryptedStorage
+import com.zilch.crypto.storage.StorageRootKeyManager
 import kotlinx.coroutines.delay
 import com.zilch.ui.notifications.MessageNotificationManager
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -29,6 +33,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
     private val cryptoEngine = CryptoEngine.getInstance(application)
     private val bleEngine = BleMeshEngine.getInstance(application)
+    private val anonsurfEngine = AnonsurfEngine.getInstance(application)
     private val notificationManager = MessageNotificationManager(application.applicationContext)
 
     // ═══ Estado observable ═══
@@ -86,6 +91,9 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     private val _sharedFiles = MutableStateFlow<Map<String, List<SharedFile>>>(emptyMap())
     val sharedFiles: StateFlow<Map<String, List<SharedFile>>> = _sharedFiles.asStateFlow()
 
+    /** Paquetes pendientes de entrega (store-and-forward) */
+    val pendingMessageCount: StateFlow<Int> get() = bleEngine.pendingCount
+
     init {
         // Iniciar el motor criptográfico con el scope del ViewModel
         // para que los temporizadores de regeneración de identidad
@@ -100,11 +108,13 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         }
         loadIdentity()
         startBleEngine()
+        startTorEngine()
 
-        // Initialize encrypted storage for message persistence
+        // Inicializar almacenamiento cifrado con la SRK (misma clave que
+        // ZilchApp): estable entre reinicios, sin acoplar la passphrase
+        // de la DB a la identidad efímera.
         try {
-            val seed = cryptoEngine.identityManager.currentIdentity.publicKeyBytes
-            EncryptedStorage.initialize(application, seed)
+            EncryptedStorage.initialize(application)
             loadPersistedMessages()
         } catch (e: Exception) {
             Log.e("HomeViewModel", "Error init storage: ${e.message}")
@@ -124,6 +134,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
      */
     fun updateTorStatus(status: TorStatus) {
         _torStatus.value = status
+        refreshTransportSelection()
     }
 
     /**
@@ -164,6 +175,13 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             EncryptedStorage.forensicDestroy(getApplication<Application>())
         } catch (_: Exception) {
         }
+
+        // Sin SRK, una futura DB cifrada con la clave anterior es
+        // irrecuperable incluso si el archivo sobreviviera al borrado.
+        try {
+            StorageRootKeyManager.destroy(getApplication<Application>())
+        } catch (_: Exception) {
+        }
     }
 
     // ═══ BLE MESH ═══
@@ -176,14 +194,20 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             delay(600L) // Esperar a que CryptoEngine genere la identidad
             try {
                 val nodeId = cryptoEngine.getCurrentNodeId()
-                val publicKeyBytes = cryptoEngine.identityManager.currentIdentity.publicKeyBytes
-                bleEngine.start(viewModelScope, nodeId, publicKeyBytes)
+                val identity = cryptoEngine.identityManager.currentIdentity
+                bleEngine.start(
+                    viewModelScope, nodeId,
+                    identity.publicKeyBytes,
+                    identity.x25519PrivateKeyBytes,
+                    identity.privateKeyBytes
+                )
 
                 // Observar peers descubiertos
                 launch {
                     bleEngine.peers.collect { peerMap ->
                         _peers.value = peerMap.values.toList()
                         _peerCount.value = peerMap.size
+                        refreshTransportSelection()
                         rebuildChatPreviews()
                     }
                 }
@@ -234,6 +258,59 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
 
+                // Callback: mensaje de grupo cifrado (descifrado en el engine)
+                bleEngine.setOnGroupMessage { groupId, senderNodeId, senderFingerprint, text ->
+                    addIncomingGroupMessage(groupId, senderNodeId, senderFingerprint, text)
+                }
+
+                // Callback: archivo recibido completo (SHA-256 verificado)
+                bleEngine.setOnFileReceived { senderNodeId, manifest, data ->
+                    try {
+                        val dir = java.io.File(getApplication<Application>().filesDir, "received")
+                        dir.mkdirs()
+                        val safeName = manifest.name.replace(Regex("[^A-Za-z0-9._-]"), "_")
+                        val out = java.io.File(dir, "${System.currentTimeMillis()}_$safeName")
+                        java.io.FileOutputStream(out).use { it.write(data) }
+                        registerReceivedFile(
+                            senderNodeId,
+                            SharedFile(
+                                id = manifest.fileId,
+                                fileName = manifest.name,
+                                fileSize = manifest.size,
+                                mimeType = "",
+                                filePath = out.absolutePath,
+                                isSent = false
+                            )
+                        )
+                    } catch (e: Exception) {
+                        Log.e("HomeViewModel", "Error guardando archivo recibido: ${e.message}")
+                    }
+                }
+
+                // Restaurar grupos persistidos (sobreviven reinicios)
+                try {
+                    EncryptedStorage.getAllGroups().forEach { stored ->
+                        if (stored.groupKey.isEmpty()) return@forEach
+                        if (!bleEngine.importGroupKey(stored.groupId, stored.name, stored.adminNodeId, stored.groupKey)) {
+                            Log.w("HomeViewModel", "Grupo ${stored.groupId} no restaurado")
+                            return@forEach
+                        }
+                        if (_groups.value.none { it.groupId == stored.groupId }) {
+                            _groups.value = _groups.value + GroupInfo(
+                                groupId = stored.groupId,
+                                name = stored.name,
+                                members = bleEngine.groupMembers(stored.groupId).toList(),
+                                createdAtMs = 0L
+                            )
+                        }
+                        if (!_groupMessages.value.containsKey(stored.groupId)) {
+                            _groupMessages.value = _groupMessages.value + (stored.groupId to emptyList())
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.e("HomeViewModel", "Error restaurando grupos: ${e.message}")
+                }
+
                 // Iniciar discovery automáticamente
                 bleEngine.startDiscovery()
                 _statusMessage.value = "BLE activo — escaneando"
@@ -252,6 +329,38 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             bleEngine.startDiscovery()
         } catch (e: Exception) {
             Log.e("HomeViewModel", "Error starting discovery: ${e.message}")
+        }
+    }
+
+    /**
+     * Envía un chunk de audio cifrado a un peer durante una llamada de voz.
+     */
+    fun sendAudioChunk(peerNodeId: String, chunk: ByteArray) {
+        viewModelScope.launch {
+            try {
+                bleEngine.sendAudioChunk(peerNodeId, chunk)
+            } catch (e: Exception) {
+                Log.e("HomeViewModel", "Error enviando audio: ${e.message}")
+            }
+        }
+    }
+
+    /**
+     * Registra el listener de audio recibido por BLE (o null para desregistrar).
+     */
+    fun setOnAudioReceived(listener: ((String, ByteArray) -> Unit)?) {
+        bleEngine.setOnAudioReceived(listener)
+    }
+
+    /**
+     * Clave AES de la llamada de voz con un peer, derivada del secreto
+     * compartido. Ambos extremos obtienen la misma clave.
+     */
+    fun getVoiceCallKey(peerNodeId: String): javax.crypto.SecretKey? {
+        return try {
+            bleEngine.getVoiceCallKey(peerNodeId)
+        } catch (e: Exception) {
+            null
         }
     }
 
@@ -309,6 +418,58 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    // ═══════════ TOR / ANONSURF ═══════════
+
+    /**
+     * Inicia el motor Tor (proceso embebido u Orbot) y refleja su estado
+     * real en el indicador de la UI.
+     */
+    private fun startTorEngine() {
+        viewModelScope.launch {
+            try {
+                anonsurfEngine.start(viewModelScope)
+            } catch (e: Exception) {
+                Log.e("HomeViewModel", "Error iniciando Tor: ${e.message}")
+            }
+        }
+
+        viewModelScope.launch {
+            kotlinx.coroutines.flow.combine(
+                anonsurfEngine.torManagerState,
+                anonsurfEngine.torStatus
+            ) { managerState, verifierStatus ->
+                when {
+                    _isKillSwitchActive.value -> TorStatus.KILL_SWITCH
+                    managerState == TorManager.TorState.READY &&
+                            verifierStatus == TorIpVerifier.TorStatus.ACTIVE -> TorStatus.ACTIVE
+                    managerState == TorManager.TorState.STARTING ||
+                            managerState == TorManager.TorState.BOOTSTRAPPING -> TorStatus.CHECKING
+                    else -> TorStatus.INACTIVE
+                }
+            }.collect { status -> _torStatus.value = status }
+        }
+
+        anonsurfEngine.setOnKillSwitchStateChanged { active, _ ->
+            if (active) {
+                _isKillSwitchActive.value = true
+                _torStatus.value = TorStatus.KILL_SWITCH
+            }
+        }
+    }
+
+    /**
+     * Verifica que el tráfico sale realmente por Tor (comprueba IP de salida).
+     */
+    fun verifyTor() {
+        viewModelScope.launch {
+            try {
+                anonsurfEngine.verifyTorConnection()
+            } catch (e: Exception) {
+                Log.e("HomeViewModel", "Error verificando Tor: ${e.message}")
+            }
+        }
+    }
+
     /**
      * Procesa un QR escaneado y añade el contacto al BLE engine.
      */
@@ -321,7 +482,8 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                     peerNodeId = contact.nodeId,
                     fingerprint = contact.fingerprint,
                     publicKeyBytes = contact.publicKeyBytes,
-                    temporaryAddress = contact.addresses.firstOrNull() ?: ""
+                    temporaryAddress = contact.addresses.firstOrNull() ?: "",
+                    x25519PublicKeyBytes = contact.x25519PublicKeyBytes
                 )
                 _peers.value = bleEngine.peers.value.values.toList()
                 Log.i("HomeViewModel", "Contacto añadido: ${contact.fingerprint}")
@@ -364,19 +526,89 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     // ═══ GRUPOS ═══
 
     /**
-     * Crea un nuevo grupo de chat con los miembros seleccionados.
+     * Crea un nuevo grupo CIFRADO: el engine genera la clave de grupo y
+     * la distribuye por ECDH a cada miembro (GROUP_KEY_WRAP). Si el
+     * engine rechaza la creación (sin QR v2, límites), el grupo NO se
+     * muestra: no hay grupos decorativos.
      */
     fun createGroup(name: String, memberNodeIds: List<String>) {
-        val groupId = "group_${System.currentTimeMillis()}"
-        val group = GroupInfo(
+        viewModelScope.launch {
+            try {
+                val groupId = "g${System.currentTimeMillis()}"
+                val wraps = bleEngine.createGroup(groupId, name, memberNodeIds)
+                val group = GroupInfo(
+                    groupId = groupId,
+                    name = name,
+                    members = wraps.keys.toList(),
+                    createdAtMs = System.currentTimeMillis()
+                )
+                _groups.value = _groups.value + group
+                _groupMessages.value = _groupMessages.value + (groupId to emptyList())
+                try {
+                    EncryptedStorage.storeGroup(
+                        groupId = groupId,
+                        name = name,
+                        adminNodeId = _nodeId.value,
+                        groupKey = bleEngine.exportGroupKey(groupId) ?: ByteArray(0)
+                    )
+                } catch (e: Exception) {
+                    Log.e("HomeViewModel", "Error persistiendo grupo: ${e.message}")
+                }
+                Log.i("HomeViewModel", "Grupo cifrado creado: $name (${wraps.size}/${memberNodeIds.size} claves distribuidas)")
+            } catch (e: Exception) {
+                Log.e("HomeViewModel", "Error creando grupo: ${e.message}")
+                _statusMessage.value = "No se pudo crear el grupo (se requieren contactos QR v2)"
+            }
+        }
+    }
+
+    /** Registra un mensaje de grupo entrante y su grupo si es nuevo */
+    private fun addIncomingGroupMessage(groupId: String, senderNodeId: String, senderName: String, text: String) {
+        if (_groups.value.none { it.groupId == groupId }) {
+            val name = bleEngine.knownGroups()[groupId] ?: groupId
+            _groups.value = _groups.value + GroupInfo(
+                groupId = groupId,
+                name = name,
+                members = bleEngine.groupMembers(groupId).toList(),
+                createdAtMs = System.currentTimeMillis()
+            )
+            try {
+                EncryptedStorage.storeGroup(
+                    groupId = groupId,
+                    name = name,
+                    adminNodeId = bleEngine.groupAdminNodeId(groupId) ?: "",
+                    groupKey = bleEngine.exportGroupKey(groupId) ?: ByteArray(0)
+                )
+            } catch (e: Exception) {
+                Log.e("HomeViewModel", "Error persistiendo grupo entrante: ${e.message}")
+            }
+        }
+        if (!_groupMessages.value.containsKey(groupId)) {
+            _groupMessages.value = _groupMessages.value + (groupId to emptyList())
+        }
+
+        val sender = senderName.ifBlank { senderNodeId.take(12) }
+        val msg = GroupMessage(
+            id = "grecv_${System.currentTimeMillis()}",
             groupId = groupId,
-            name = name,
-            members = memberNodeIds,
-            createdAtMs = System.currentTimeMillis()
+            senderNodeId = senderNodeId,
+            senderName = sender,
+            content = text,
+            timestampMs = System.currentTimeMillis(),
+            isFromLocal = false
         )
-        _groups.value = _groups.value + group
-        _groupMessages.value = _groupMessages.value + (groupId to emptyList())
-        Log.i("HomeViewModel", "Grupo creado: $name con ${memberNodeIds.size} miembros")
+        val current = _groupMessages.value.toMutableMap()
+        val groupMsgs = (current[groupId] ?: emptyList()).toMutableList()
+        groupMsgs.add(msg)
+        current[groupId] = groupMsgs
+        _groupMessages.value = current
+
+        _groups.value = _groups.value.map {
+            if (it.groupId == groupId) it.copy(
+                lastMessage = text,
+                lastMessageTimeMs = System.currentTimeMillis()
+            ) else it
+        }
     }
 
     /**
@@ -409,14 +641,14 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             ) else it
         }
 
-        // Enviar vía BLE a cada miembro del grupo
+        // Cifrar con la clave de grupo y enviar una sola vez (el engine
+        // la reparte a cada miembro; los relés no ven el contenido)
         viewModelScope.launch {
-            for (memberNodeId in group.members) {
-                try {
-                    bleEngine.sendMessage(memberNodeId, "[GRP:${groupId}]$text")
-                } catch (e: Exception) {
-                    Log.e("HomeViewModel", "Error enviando a grupo[$memberNodeId]: ${e.message}")
-                }
+            try {
+                val sent = bleEngine.sendGroupMessage(groupId, text)
+                Log.i("HomeViewModel", "Mensaje de grupo enviado a $sent/${group.members.size} miembros")
+            } catch (e: Exception) {
+                Log.e("HomeViewModel", "Error enviando mensaje de grupo: ${e.message}")
             }
         }
     }
@@ -446,15 +678,29 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * Envía un archivo a un peer vía BLE como Base64 chunks.
+     * Envía un archivo a un peer vía el FileTransferManager del engine:
+     * manifest + chunks FILE_* cifrados E2E (ratchet + firma), reanudable
+     * y verificado con SHA-256 en el receptor. Sin Base64 decorativo.
      */
     fun sendFileToPeer(peerNodeId: String, fileName: String, mimeType: String, fileBytes: ByteArray) {
         viewModelScope.launch {
             try {
-                val encoded = java.util.Base64.getEncoder().encodeToString(fileBytes)
-                bleEngine.sendMessage(peerNodeId, "[FILE:$fileName:$mimeType:${fileBytes.size}]$encoded")
+                val manifest = bleEngine.sendFile(peerNodeId, fileName, fileBytes)
+                registerSentFile(
+                    peerNodeId,
+                    SharedFile(
+                        id = manifest.fileId,
+                        fileName = fileName,
+                        fileSize = fileBytes.size.toLong(),
+                        mimeType = mimeType,
+                        filePath = "",
+                        isSent = true
+                    )
+                )
+                _statusMessage.value = "Archivo en transferencia: $fileName"
             } catch (e: Exception) {
                 Log.e("HomeViewModel", "Error enviando archivo: ${e.message}")
+                _statusMessage.value = "No se pudo enviar el archivo"
             }
         }
     }
@@ -518,5 +764,55 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             .sortedByDescending { it.lastMessageTimeMs }
 
         _chatPreviews.value = allChats
+    }
+
+    // ═══ TRANSPORTE ═══
+
+    /** Transporte elegido por el selector (id, vacío si ninguno sirve) */
+    private val _selectedTransport = MutableStateFlow("")
+    val selectedTransport: StateFlow<String> = _selectedTransport.asStateFlow()
+
+    /**
+     * Adaptador de decisión: no envía nada, solo declara capacidades y
+     * disponibilidad REAL del dispositivo para el TransportManager.
+     */
+    private class DecisionTransport(
+        override val id: String,
+        override val capabilities: com.zilch.blemesh.transport.TransportCapabilities,
+        private val disponible: Boolean
+    ) : com.zilch.blemesh.transport.Transport {
+        override fun isAvailable(): Boolean = disponible
+        override suspend fun send(frame: ByteArray, to: String?): Boolean = false
+    }
+
+    /**
+     * Recalcula el transporte ideal según el estado real: peers BLE
+     * alcanzables, estado de Tor y hardware disponible. Los medios sin
+     * wiring físico (Wi-Fi Direct, NFC, LoRa, ultrasonidos) se declaran
+     * NO disponibles: nunca se eligen sobre promesas.
+     */
+    fun refreshTransportSelection(
+        sizeBytes: Int = 512,
+        urgent: Boolean = false,
+        preferPrivacy: Boolean = false
+    ) {
+        try {
+            val caps = com.zilch.blemesh.transport.TransportProfiles
+            val bleUp = _peers.value.any { it.isReachable }
+            val torUp = _torStatus.value == TorStatus.ACTIVE
+            val transports = listOf(
+                DecisionTransport("ble", caps.BLE, bleUp),
+                DecisionTransport("internet_tor", caps.INTERNET_TOR, torUp),
+                DecisionTransport("qr", caps.QR, true)
+            )
+            val opciones = com.zilch.blemesh.transport.TransportManager.SelectionOptions(
+                urgent = urgent,
+                preferPrivacy = preferPrivacy
+            )
+            _selectedTransport.value = com.zilch.blemesh.transport.TransportManager(transports)
+                .selectTransport(sizeBytes, opciones)?.id ?: ""
+        } catch (e: Exception) {
+            Log.e("HomeViewModel", "Error seleccionando transporte: ${e.message}")
+        }
     }
 }

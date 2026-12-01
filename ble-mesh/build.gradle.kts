@@ -1,5 +1,6 @@
 plugins {
     id("com.android.library")
+    id("org.jetbrains.kotlinx.kover")
     id("org.jetbrains.kotlin.android")
 }
 
@@ -32,12 +33,21 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
+    testOptions {
+        unitTests {
+            isReturnDefaultValues = true
+        }
+    }
+
     kotlinOptions {
         jvmTarget = "17"
     }
 }
 
 dependencies {
+    // ═══ Módulo criptográfico (GroupCrypto para grupos cifrados) ═══
+    implementation(project(":crypto-engine"))
+
     // ═══ AndroidX ═══
     implementation("androidx.core:core-ktx:1.12.0")
     implementation("androidx.annotation:annotation:1.7.1")

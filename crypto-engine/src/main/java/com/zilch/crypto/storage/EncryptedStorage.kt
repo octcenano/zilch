@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import net.sqlcipher.Cursor
 import net.sqlcipher.database.SQLiteDatabase
+import net.sqlcipher.database.SQLiteOpenHelper
 import java.io.File
 import java.security.SecureRandom
 
@@ -15,19 +16,24 @@ import java.security.SecureRandom
  * ═══════════════════════════════════════════════════════════════════════════
  *
  * Todo el almacenamiento pasa por SQLCipher (AES-256-CBC).
- * La passphrase se deriva de la identidad efímera actual:
+ * La passphrase se deriva de la clave raíz de almacenamiento (SRK,
+ * ver [StorageRootKeyManager]): aleatoria, estable entre reinicios y
+ * rotaciones de identidad, cifrada en reposo con AndroidKeyStore:
  *
- *   passphrase = HKDF(identity.seed, "zilch-sqlcipher-v1", 32bytes)
+ *   passphrase = hex(HKDF(SRK, "zilch-sqlcipher-v1", 32bytes))
  *
- * Cuando la identidad se destruye (botón de pánico), la passphrase
- * se pierde y TODOS los datos cifrados se vuelven basura inútil.
+ * Cuando el usuario pulsa el botón de pánico se destruyen DB + SRK:
+ * la passphrase se pierde y TODOS los datos cifrados se vuelven
+ * irrecuperables. Un reinicio normal NO destruye nada ([close]).
  *
  * PROPIEDADES:
  * - Cero archivos en directorios públicos de Android
  * - Cero datos en SharedPreferences
  * - La DB se almacena en getFilesDir() (privado a la app)
- * - Al panic: wipe de archivos + wipe de passphrase en RAM
- * - WAL mode para rendimiento
+ * - La SRK nunca se escribe en claro en disco
+ * - Al panic: wipe de archivos + SRK + wipe de passphrase en RAM
+ * - Se usa SQLiteOpenHelper (camino canónico de SQLCipher) sin PRAGMA
+ *   de cifrado: los defaults de 4.5.4 ya son compat=4/page=4096/DELETE
  * - Sin external storage NUNCA
  */
 object EncryptedStorage {
@@ -40,11 +46,22 @@ object EncryptedStorage {
     private var passphraseBytes: ByteArray? = null
 
     /**
-     * Inicializa la base de datos cifrada.
+     * Inicializa la base de datos cifrada con la clave raíz de
+     * almacenamiento (SRK): estable entre reinicios y rotaciones de
+     * identidad, protegida por AndroidKeyStore (ver
+     * [StorageRootKeyManager]). Es el camino que usa la app.
+     */
+    fun initialize(context: Context) {
+        initialize(context, StorageRootKeyManager.loadOrCreate(context))
+    }
+
+    /**
+     * Inicializa la base de datos cifrada derivando la passphrase de la
+     * semilla proporcionada. Reservado para tests instrumentados con
+     * semilla controlada; la app usa [initialize] con SRK.
      *
      * @param context Contexto Android
-     * @param identitySeed Semilla de la identidad actual (32 bytes)
-     *                     Se usa para derivar la passphrase de cifrado.
+     * @param identitySeed Semilla (>= 32 bytes) para derivar la passphrase
      */
     fun initialize(context: Context, identitySeed: ByteArray) {
         if (database?.isOpen == true) {
@@ -52,29 +69,53 @@ object EncryptedStorage {
             return
         }
 
-        // Derivar passphrase de la semilla de identidad
-        passphraseBytes = derivePassphrase(identitySeed)
-
-        val dbPath = File(context.filesDir, DB_NAME)
-
         SQLiteDatabase.loadLibs(context)
 
-        // SQLCipher 4.x: openDatabase con passphrase como String
-        val passphraseStr = String(passphraseBytes!!, Charsets.UTF_8)
-        database = SQLiteDatabase.openDatabase(
-            dbPath.absolutePath,
-            passphraseStr,
-            null,
-            SQLiteDatabase.CREATE_IF_NECESSARY
-        )
+        // Toda la operación es atómica: la instancia se asigna SOLO si la
+        // apertura y el esquema completan, y ante cualquier fallo se
+        // limpia la passphrase de memoria.
+        passphraseBytes = derivePassphrase(identitySeed)
 
-        database?.execSQL("PRAGMA cipher_compatibility = 4")
-        database?.execSQL("PRAGMA cipher_page_size = 4096")
-        database?.execSQL("PRAGMA journal_mode=WAL")
+        try {
+            // Passphrase SIEMPRE en hex (64 chars): convertir bytes
+            // aleatorios a String UTF-8 directamente es con pérdida (los
+            // bytes no-ASCII colapsan a U+FFFD) y degradaría la entropía.
+            val passphraseStr = passphraseBytes!!.toHex()
 
-        createTables()
-        Log.i(TAG, "Base de datos cifrada inicializada")
+            // SQLiteOpenHelper es el camino canónico de SQLCipher para
+            // crear/abrir/REABRIR la DB. (openDatabase() crudo fallaba al
+            // reabrir un archivo existente: "out of memory" en toda
+            // operación posterior.) No se tocan PRAGMA de cifrado:
+            // cipher_compatibility=4, cipher_page_size=4096 y
+            // journal_mode=DELETE ya son los valores por defecto de
+            // SQLCipher 4.5.4, y fijarlos tras el open es fuente de fallos.
+            val helper = object : SQLiteOpenHelper(context, DB_NAME, null, DB_VERSION) {
+                override fun onCreate(db: SQLiteDatabase) {
+                    createTables(db)
+                }
+
+                override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+                    // Esquema v1; migraciones futuras aquí
+                }
+            }
+            val db = helper.getWritableDatabase(passphraseStr)
+
+            // Sonda: SQLCipher valida la clave al leer; si la passphrase
+            // no corresponde al archivo existente, falla AQUÍ (y no a mitad
+            // de una operación del usuario).
+            db.rawQuery("SELECT count(*) FROM sqlite_master", null).use { it.moveToFirst() }
+
+            database = db
+            Log.i(TAG, "Base de datos cifrada inicializada")
+        } catch (e: Exception) {
+            passphraseBytes?.fill(0)
+            passphraseBytes = null
+            throw e
+        }
     }
+
+    private fun ByteArray.toHex(): String =
+        joinToString("") { "%02x".format(it) }
 
     // ═══ Mensajes cifrados ════════════════════════════════════════
 
@@ -319,6 +360,9 @@ object EncryptedStorage {
 
     // ═══ Mensajes de chat (UI layer) ════════════════════════════════════
 
+    /** true si la base de datos está abierta y operativa */
+    fun isInitialized(): Boolean = database?.isOpen == true
+
     fun storeChatMessage(
         messageId: String,
         peerNodeId: String,
@@ -327,7 +371,9 @@ object EncryptedStorage {
         timestampMs: Long,
         status: String = "SENT"
     ) {
-        val db = database ?: return
+        // ESTRICTO: un store silencioso sería pérdida de datos sin aviso.
+        // Los call-sites ya capturan la excepción y la registran.
+        val db = database ?: throw IllegalStateException("DB no inicializada")
         db.execSQL(
             """INSERT OR REPLACE INTO chat_messages
                (message_id, peer_node_id, content, is_from_local, timestamp_ms, status)
@@ -430,26 +476,56 @@ object EncryptedStorage {
      * Destrucción forense de toda la base de datos.
      * Sobreescribe archivos con bytes aleatorios antes de borrar.
      */
+    /**
+     * Cierra la base de datos de forma limpia (fin de sesión normal).
+     * NO destruye nada: los datos persisten para la próxima apertura
+     * (la SRK sigue intacta). Para destrucción real, [forensicDestroy].
+     */
+    fun close() {
+        try {
+            database?.close()
+            database = null
+            passphraseBytes?.fill(0)
+            passphraseBytes = null
+            Log.i(TAG, "Base de datos cerrada (persistente)")
+        } catch (e: Exception) {
+            Log.e(TAG, "Error cerrando DB: ${e.message}")
+        }
+    }
+
     fun forensicDestroy(context: Context) {
         Log.e(TAG, "DESTRUCCIÓN FORENSE DE BASE DE DATOS")
 
         try {
-            // 1. Cerrar DB
-            database?.close()
+            // 1. Cerrar DB (database = null primero: si close() lanza,
+            //    no debe quedar una referencia a un handle cerrado)
+            val db = database
             database = null
+            db?.close()
 
             // 2. Wipe passphrase de memoria
             passphraseBytes?.let { SecureRandom().nextBytes(it) }
             passphraseBytes?.fill(0)
             passphraseBytes = null
 
-            // 3. Sobreescribir archivos de DB
-            val dbFile = File(context.filesDir, DB_NAME)
-            val dbWal = File(context.filesDir, "$DB_NAME-wal")
-            val dbShm = File(context.filesDir, "$DB_NAME-shm")
-            val dbJournal = File(context.filesDir, "$DB_NAME-journal")
+            // 3. Sobreescribir archivos de DB. La DB vive en la ubicación
+            //    canónica de Android (getDatabasePath → databases/), que es
+            //    la que usa SQLiteOpenHelper. Se borra también la ubicación
+            //    legacy filesDir/ por si queda una BD de un alpha anterior.
+            val base = context.getDatabasePath(DB_NAME).parentFile
+            val legacy = context.filesDir
+            val candidatos = listOfNotNull(
+                File(base, DB_NAME),
+                File(base, "$DB_NAME-wal"),
+                File(base, "$DB_NAME-shm"),
+                File(base, "$DB_NAME-journal"),
+                File(legacy, DB_NAME),
+                File(legacy, "$DB_NAME-wal"),
+                File(legacy, "$DB_NAME-shm"),
+                File(legacy, "$DB_NAME-journal")
+            )
 
-            listOf(dbFile, dbWal, dbShm, dbJournal).forEach { file ->
+            candidatos.forEach { file ->
                 if (file.exists()) {
                     // Sobreescribir con random bytes 3 veces
                     repeat(3) {
@@ -469,9 +545,7 @@ object EncryptedStorage {
 
     // ═══ Schema ════════════════════════════════════════════════════
 
-    private fun createTables() {
-        val db = database ?: return
-
+    private fun createTables(db: SQLiteDatabase) {
         db.execSQL(
             """
             CREATE TABLE IF NOT EXISTS messages (
@@ -536,6 +610,60 @@ object EncryptedStorage {
         )
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_chat_messages_peer ON chat_messages(peer_node_id)")
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_chat_messages_timestamp ON chat_messages(timestamp_ms)")
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS groups (
+                group_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                admin_node_id TEXT NOT NULL,
+                group_key BLOB NOT NULL,
+                created_at_ms INTEGER NOT NULL
+            )
+        """
+        )
+    }
+
+    // ════ Grupos cifrados (claves de grupo) ════
+
+    /** Persiste la clave de grupo de un grupo (ya dentro de la DB cifrada) */
+    fun storeGroup(groupId: String, name: String, adminNodeId: String, groupKey: ByteArray) {
+        val db = database ?: throw IllegalStateException("DB no inicializada")
+        db.execSQL(
+            """INSERT OR REPLACE INTO groups
+               (group_id, name, admin_node_id, group_key, created_at_ms)
+               VALUES (?, ?, ?, ?, ?)""",
+            arrayOf(groupId, name, adminNodeId, groupKey, System.currentTimeMillis())
+        )
+    }
+
+    /** Grupos persistidos: (groupId, nombre, adminNodeId, clave) */
+    fun getAllGroups(): List<StoredGroup> {
+        val db = database ?: return emptyList()
+        val cursor = db.rawQuery(
+            "SELECT group_id, name, admin_node_id, group_key FROM groups",
+            null
+        )
+        return cursor.use {
+            val out = ArrayList<StoredGroup>()
+            while (it.moveToNext()) {
+                out.add(
+                    StoredGroup(
+                        groupId = it.getString(0),
+                        name = it.getString(1),
+                        adminNodeId = it.getString(2),
+                        groupKey = it.getBlob(3)
+                    )
+                )
+            }
+            out
+        }
+    }
+
+    /** Elimina un grupo persistido (claves incluidas) */
+    fun deleteGroup(groupId: String) {
+        val db = database ?: return
+        db.execSQL("DELETE FROM groups WHERE group_id = ?", arrayOf(groupId))
     }
 
     // ═══ Derivación de passphrase ══════════════════════════════════
@@ -587,5 +715,12 @@ object EncryptedStorage {
         val isFromLocal: Boolean,
         val timestampMs: Long,
         val status: String = "SENT"  // SENT, DELIVERED, READ
+    )
+
+    data class StoredGroup(
+        val groupId: String,
+        val name: String,
+        val adminNodeId: String,
+        val groupKey: ByteArray
     )
 }

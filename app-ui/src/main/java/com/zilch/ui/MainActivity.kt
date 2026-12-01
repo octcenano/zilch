@@ -34,6 +34,8 @@ import com.zilch.ui.screens.contacts.ContactsScreen
 import com.zilch.ui.screens.home.HomeViewModel
 import com.zilch.ui.screens.inbox.InboxMessage
 import com.zilch.ui.screens.inbox.InboxScreen
+import com.zilch.ui.screens.mail.MailViewModel
+import com.zilch.ui.screens.mail.MailScreen
 import com.zilch.ui.screens.groups.GroupListScreen
 import com.zilch.ui.screens.groups.GroupChatScreen
 import com.zilch.ui.screens.onboarding.OnboardingScreen
@@ -73,7 +75,7 @@ fun ZilchNavGraph() {
     val currentRoute = navBackStackEntry?.destination?.route
 
     // Screens with bottom bar
-    val bottomBarRoutes = listOf(Routes.CHATS, Routes.GROUP_LIST, Routes.SETTINGS)
+    val bottomBarRoutes = listOf(Routes.CHATS, Routes.GROUP_LIST, Routes.MAIL, Routes.SETTINGS)
     val showBottomBar = currentRoute in bottomBarRoutes
 
     // Datos reales de los motores BLE y crypto
@@ -167,8 +169,10 @@ fun ZilchNavGraph() {
 
             // ═══ CHATS (principal — estilo WhatsApp) ═══
             composable(Routes.CHATS) {
+                val pendingCount by homeViewModel.pendingMessageCount.collectAsState()
                 ChatListScreen(
                     chats = realChats,
+                    pendingMessageCount = pendingCount,
                     onChatClick = { nodeId ->
                         navController.navigate(Routes.nearbyChat(nodeId))
                     },
@@ -245,6 +249,33 @@ fun ZilchNavGraph() {
             }
 
             // ═══ AJUSTES ═══
+            // ═══ CORREO (cuenta real por Tor) ═══
+            composable(Routes.MAIL) {
+                val mailViewModel: MailViewModel = viewModel()
+                val mailState by mailViewModel.state.collectAsState()
+                val mailMessages by mailViewModel.messages.collectAsState()
+                val mailError by mailViewModel.error.collectAsState()
+                val mailTor by mailViewModel.routeThroughTor.collectAsState()
+                val mailAccount by mailViewModel.accountEmail.collectAsState()
+
+                MailScreen(
+                    state = mailState,
+                    messages = mailMessages,
+                    error = mailError,
+                    routeThroughTor = mailTor,
+                    accountEmail = mailAccount,
+                    onConnect = { email, pass, iHost, iPort, sHost, sPort, useTor ->
+                        mailViewModel.connect(email, pass, iHost, iPort, sHost, sPort, useTor)
+                    },
+                    onRefresh = { mailViewModel.refresh() },
+                    onDisconnect = { mailViewModel.disconnect() },
+                    onSend = { to, subject, body, onResult ->
+                        mailViewModel.send(to, subject, body, onResult)
+                    },
+                    onWipe = { mailViewModel.wipe() }
+                )
+            }
+
             composable(Routes.SETTINGS) {
                 val torStatusText = when (torStatus) {
                     com.zilch.ui.components.TorStatus.ACTIVE -> "Activo"
@@ -266,7 +297,7 @@ fun ZilchNavGraph() {
                     torStatusColor = torStatusColor,
                     isKillSwitchActive = isKillSwitchActive,
                     notificationsEnabled = notificationsEnabled,
-                    onVerifyTor = { /* Verificar Tor */ },
+                    onVerifyTor = { homeViewModel.verifyTor() },
                     onShowQr = { navController.navigate(Routes.QR_RECEIVE) },
                     onEmergencyDestroy = {
                         homeViewModel.emergencyDestroy()
@@ -471,11 +502,14 @@ fun ZilchNavGraph() {
                 val peer = peers.find { it.nodeId == peerNodeId }
                 val peerFingerprint = peer?.fingerprint ?: peerNodeId.take(8)
 
-                // Generate a session key for the call
-                val callKey = remember {
-                    javax.crypto.KeyGenerator.getInstance("AES").apply {
-                        init(256)
-                    }.generateKey()
+                // Clave de la llamada: derivada del secreto compartido con el
+                // peer, de forma determinista, así ambos extremos cifran con
+                // la misma clave sin intercambiar material por el aire.
+                val callKey = remember(peerNodeId) {
+                    homeViewModel.getVoiceCallKey(peerNodeId)
+                        ?: javax.crypto.KeyGenerator.getInstance("AES").apply {
+                            init(256)
+                        }.generateKey()
                 }
 
                 val ctx = androidx.compose.ui.platform.LocalContext.current
@@ -495,10 +529,37 @@ fun ZilchNavGraph() {
                 val isSpeakerOn by voiceCall.isSpeakerOn.collectAsState()
 
                 LaunchedEffect(peerNodeId) {
+                    // Ruta de audio: micrófono → cifrado → BLE → altavoz remoto
+                    voiceCall.onAudioChunkReady = { chunk ->
+                        homeViewModel.sendAudioChunk(peerNodeId, chunk)
+                    }
+                    homeViewModel.setOnAudioReceived { senderNodeId, chunk ->
+                        if (senderNodeId == peerNodeId) {
+                            voiceCall.receiveAudioChunk(chunk)
+                        }
+                    }
                     try {
-                        voiceCall.startCall()
+                        if (androidx.core.content.ContextCompat.checkSelfPermission(
+                                ctx, android.Manifest.permission.RECORD_AUDIO
+                            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                        ) {
+                            voiceCall.startCall()
+                        } else {
+                            Log.w("NavGraph", "Sin RECORD_AUDIO: llamada solo de recepción")
+                        }
                     } catch (e: Exception) {
                         Log.e("NavGraph", "Error starting call: ${e.message}")
+                    }
+                    // Mantener discovery activo para (re)conectar con el peer
+                    try {
+                        homeViewModel.startDiscovery()
+                    } catch (_: Exception) {
+                    }
+                }
+
+                DisposableEffect(peerNodeId) {
+                    onDispose {
+                        homeViewModel.setOnAudioReceived(null)
                     }
                 }
 

@@ -1,5 +1,6 @@
 package com.zilch.blemesh.scanning
 
+import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
 import android.bluetooth.le.ScanCallback
@@ -35,6 +36,7 @@ import kotlinx.coroutines.flow.asStateFlow
  * NOTA: En Android 6-11, el escaneo BLE requiere ACCESS_FINE_LOCATION.
  * En Android 12+, BLUETOOTH_SCAN con neverForLocation es suficiente.
  */
+@SuppressLint("MissingPermission")
 class BleScanner(private val context: Context) {
 
     companion object {

@@ -11,8 +11,8 @@ android {
         applicationId = "com.zilch.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1.0-alpha"
+        versionCode = 5
+        versionName = "0.5.0-alpha"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         // Sin Firebase, sin Play Services
@@ -67,6 +67,7 @@ dependencies {
     implementation(project(":anonsurf-engine"))
     implementation(project(":crypto-engine"))
     implementation(project(":ble-mesh"))
+    implementation(project(":mail-engine"))
 
     // ═══ Jetpack Compose (100% open source, parte de AndroidX) ═══
     val composeBom = platform("androidx.compose:compose-bom:2024.01.00")

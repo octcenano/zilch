@@ -68,7 +68,10 @@ object QrDecoder {
         /** Timestamp de expiración del QR */
         val expiresAtMs: Long,
         /** Versión del protocolo */
-        val protocolVersion: Int
+        val protocolVersion: Int,
+
+        /** Clave pública X25519 del emisor (QR v2) — null en QRs v1 */
+        val x25519PublicKeyBytes: ByteArray? = null
     ) {
         /** Verifica si el QR ha expirado */
         val isExpired: Boolean
@@ -166,11 +169,36 @@ object QrDecoder {
             throw CryptoEngineException.QrPayloadInvalid("Firma inválida")
         }
 
-        // Reconstruir la cadena canonical que fue firmada
+        // Reconstruir la cadena canonical que fue firmada.
+        // v2 añade la clave pública X25519 ("xk") a la cadena firmada.
         val timestamp = json.getLong("ts")
         val address = json.getString("addr")
+        val x25519PubB64: String? = if (version >= 2) {
+            if (!json.has("xk") || json.isNull("xk")) {
+                throw CryptoEngineException.QrPayloadInvalid(
+                    "QR v2 sin clave X25519 (campo xk)"
+                )
+            }
+            val xk = try {
+                Base64.getDecoder().decode(json.getString("xk"))
+            } catch (e: Exception) {
+                throw CryptoEngineException.QrPayloadInvalid("Clave X25519 inválida")
+            }
+            if (xk.size != 32) {
+                throw CryptoEngineException.QrPayloadInvalid(
+                    "Clave X25519 debe tener 32 bytes, tiene ${xk.size}"
+                )
+            }
+            json.getString("xk")
+        } else {
+            null
+        }
 
-        val dataToVerify = "zilch-qr|$version|$publicKeyB64|$address|$timestamp|$expiration"
+        val dataToVerify = if (version >= 2 && x25519PubB64 != null) {
+            "zilch-qr|$version|$publicKeyB64|$x25519PubB64|$address|$timestamp|$expiration"
+        } else {
+            "zilch-qr|$version|$publicKeyB64|$address|$timestamp|$expiration"
+        }
 
         val isValid = Ed25519KeyGenerator.verify(
             data = dataToVerify.toByteArray(Charsets.UTF_8),
@@ -202,7 +230,10 @@ object QrDecoder {
             temporaryAddress = address,
             generatedAtMs = timestamp,
             expiresAtMs = expiration,
-            protocolVersion = version
+            protocolVersion = version,
+            x25519PublicKeyBytes = if (version >= 2 && x25519PubB64 != null) {
+                Base64.getDecoder().decode(x25519PubB64)
+            } else null
         )
     }
 }

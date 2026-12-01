@@ -1,35 +1,41 @@
-Name: Zilch
-Summary: Comunicación cifrada P2P offline
-Description: |
-  Zilch es una aplicación de comunicación cifrada de extremo a extremo
-  que funciona SIN conexión a internet. Los mensajes viajan entre
-  dispositivos cercanos a través de Bluetooth LE en una red mesh
-  descentralizada. No hay servidores, no hay vigilancia, no hay rastro.
-
-  Características principales:
-  - Mensajería cifrada P2P por Bluetooth LE
-  - Red mesh autónoma sin internet
-  - Identidad efímera con auto-regeneración
-  - Kill Switch de emergencia
-  - Verificación de identidad por QR + fingerprint verbal
-  - Base de datos local cifrada con SQLCipher
-  - Sin Google Play Services, sin Firebase, sin tracking
-
+# Receta de compilación para F-Droid (fdroiddata)
+#
+# Este archivo es un borrador para el Merge Request contra
+# https://gitlab.com/fdroid/fdroiddata (metadata/com.zilch.app.yml).
+# Ver docs/FDROID.md para el proceso completo de alta en el índice.
+#
 Categories:
-  - InstantMessaging
-  - FOSS
+  - Internet
+  - Security
+
 License: MIT
+AuthorName: OctceNano Group
+AuthorEmail: octcenano@proton.me
 SourceCode: https://github.com/octcenano/zilch
 IssueTracker: https://github.com/octcenano/zilch/issues
-Translation: false
+Changelog: https://github.com/octcenano/zilch/releases
 
-AutoUpdateMode: Version
-UpdateCheckMode: Tags
+AutoName: Zilch
+
+RepoType: git
+Repo: https://github.com/octcenano/zilch
 
 Builds:
+  - versionName: 0.5.0-alpha
+    versionCode: 5
+    commit: v0.5.0-alpha
+    subdir: app-ui
+    gradle:
+      - yes
+
   - versionName: 0.1.0-alpha
     versionCode: 1
     commit: v0.1.0-alpha
     subdir: app-ui
     gradle:
       - yes
+
+AutoUpdateMode: Version v%v
+UpdateCheckMode: Tags ^v[0-9.]+-alpha$
+CurrentVersion: 0.5.0-alpha
+CurrentVersionCode: 5

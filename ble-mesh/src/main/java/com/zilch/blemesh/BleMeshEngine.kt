@@ -4,12 +4,15 @@ import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattService
 import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
 import android.bluetooth.le.ScanResult
 import android.content.Context
 import android.util.Log
 import com.zilch.blemesh.advertising.BleAdvertiser
 import com.zilch.blemesh.config.BleConfig
 import com.zilch.blemesh.encryption.MeshEncryptor
+import com.zilch.blemesh.encryption.MessageSigner
+import com.zilch.blemesh.encryption.SessionRatchet
 import com.zilch.blemesh.exception.BleMeshException
 import com.zilch.blemesh.gatt.GattClientManager
 import com.zilch.blemesh.gatt.GattServerManager
@@ -18,6 +21,7 @@ import com.zilch.blemesh.message.MessageChunker
 import com.zilch.blemesh.message.MessageType
 import com.zilch.blemesh.mesh.MeshRouter
 import com.zilch.blemesh.mesh.PeerNode
+import com.zilch.blemesh.transfer.FileTransferManager
 import com.zilch.blemesh.scanning.BleScanner
 import com.zilch.blemesh.session.NearbyChatSession
 import kotlinx.coroutines.*
@@ -76,6 +80,9 @@ class BleMeshEngine private constructor(private val context: Context) {
 
     companion object {
         private const val TAG = "BleMeshEngine"
+        private const val MAX_PENDING_PACKETS_PER_PEER = 256
+        private const val PENDING_FLUSH_INTERVAL_MS = 10_000L
+        private const val VOICE_CALL_KEY_LABEL = "zilch-voice-call-v1"
 
         @Volatile
         private var instance: BleMeshEngine? = null
@@ -103,6 +110,12 @@ class BleMeshEngine private constructor(private val context: Context) {
     private val gattServer = GattServerManager(context)
     private val gattClient = GattClientManager(context)
 
+    /** Transferencia de archivos reanudable (manifest + SHA-256) sobre la malla */
+    private val fileTransfer = FileTransferManager()
+
+    /** Grupos cifrados E2E (claves de grupo + sobres) */
+    private val groupManager = com.zilch.blemesh.group.GroupManager()
+
     // ── Estado ──────────────────────────────────────────────────────
 
     private var meshRouter: MeshRouter? = null
@@ -110,11 +123,27 @@ class BleMeshEngine private constructor(private val context: Context) {
     private val _sessionMap = ConcurrentHashMap<String, NearbyChatSession>()
     private val sharedKeys = ConcurrentHashMap<String, SecretKey>()
 
+
     @Volatile
     private var myNodeId: String = ""
 
     @Volatile
     private var myPublicKeyBytes: ByteArray = ByteArray(0)
+
+    /** Clave privada X25519 local (derivada de la semilla de identidad) */
+    @Volatile
+    private var myX25519PrivateKeyBytes: ByteArray? = null
+
+    /** Clave pública X25519 local (derivada de la privada al arrancar) */
+    @Volatile
+    private var myX25519PublicKeyBytes: ByteArray = ByteArray(0)
+
+    /** Clave privada Ed25519 local para firmar mensajes salientes */
+    @Volatile
+    private var mySigningPrivateKeyBytes: ByteArray? = null
+
+    /** Ratchets simétricos por peer (forward secrecy por mensaje) */
+    private val ratchets = ConcurrentHashMap<String, SessionRatchet>()
 
     private var engineScope: CoroutineScope? = null
 
@@ -135,6 +164,26 @@ class BleMeshEngine private constructor(private val context: Context) {
     private var onMessageReceived: ((NearbyChatSession, String) -> Unit)? = null
     private var onSessionCreated: ((NearbyChatSession) -> Unit)? = null
     private var onSessionClosed: ((NearbyChatSession) -> Unit)? = null
+    private var onAudioReceived: ((senderNodeId: String, encryptedChunk: ByteArray) -> Unit)? = null
+
+    /** ACK de entrega final recibido: (messageId original, nodeId que confirmó) */
+    private var onDeliveryAck: ((acknowledgedMessageId: String, fromNodeId: String) -> Unit)? = null
+
+    /** Archivo recibido completo y verificado: (emisor, manifest, bytes) */
+    private var onFileReceived: ((senderNodeId: String, manifest: FileTransferManager.Manifest, data: ByteArray) -> Unit)? = null
+
+    /** Mensaje de grupo descifrado: (groupId, senderNodeId, fingerprint|"", texto) */
+    private var onGroupMessage: ((groupId: String, senderNodeId: String, senderFingerprint: String, text: String) -> Unit)? = null
+
+    /** Cola store-and-forward: nodeId → paquetes serializados pendientes de entrega */
+    private val pendingQueue = ConcurrentHashMap<String, MutableList<ByteArray>>()
+
+    /** Número de paquetes pendientes de entrega (store-and-forward) */
+    private val _pendingCount = MutableStateFlow(0)
+    val pendingCount: StateFlow<Int> = _pendingCount.asStateFlow()
+
+    /** Esperas de descubrimiento de servicios GATT: address → deferred */
+    private val serviceDiscoveryDeferreds = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
 
     // ════════════════════════════════════════════════════════════════
     //  API PÚBLICA — CICLO DE VIDA
@@ -147,15 +196,29 @@ class BleMeshEngine private constructor(private val context: Context) {
      * @param nodeId NodeId del nodo local (SHA-256 de su clave pública)
      * @param publicKeyBytes Clave pública Ed25519 del nodo local
      */
-    fun start(scope: CoroutineScope, nodeId: String, publicKeyBytes: ByteArray) {
+    fun start(
+        scope: CoroutineScope,
+        nodeId: String,
+        publicKeyBytes: ByteArray,
+        x25519PrivateKeyBytes: ByteArray? = null,
+        signingPrivateKeyBytes: ByteArray? = null
+    ) {
         myNodeId = nodeId
         myPublicKeyBytes = publicKeyBytes
+        myX25519PrivateKeyBytes = x25519PrivateKeyBytes
+        myX25519PublicKeyBytes = x25519PrivateKeyBytes
+            ?.let { com.zilch.blemesh.encryption.X25519Ecdh.publicKey(it) }
+            ?: ByteArray(0)
+        mySigningPrivateKeyBytes = signingPrivateKeyBytes
 
         engineScope = CoroutineScope(scope.coroutineContext + SupervisorJob())
 
-        // Iniciar router mesh
+        // Iniciar router mesh y conectar el reenvío multihop con la capa BLE
         meshRouter = MeshRouter(nodeId)
         meshRouter?.start(engineScope!!)
+        meshRouter?.setOnMessageForwarded { message, candidates ->
+            relayMessageToPeers(message, candidates)
+        }
 
         // Configurar callbacks del GATT server
         setupGattServerCallbacks()
@@ -166,6 +229,9 @@ class BleMeshEngine private constructor(private val context: Context) {
 
         // Configurar callbacks del GATT client
         setupGattClientCallbacks()
+
+        // Bucle periódico de entrega de la cola store-and-forward
+        startPendingFlushLoop()
 
         Log.i(TAG, "Motor BLE Mesh iniciado — nodeId: ${nodeId.take(16)}...")
     }
@@ -184,7 +250,12 @@ class BleMeshEngine private constructor(private val context: Context) {
         knownPeers.clear()
         _sessionMap.values.forEach { it.close() }
         _sessionMap.clear()
+        ratchets.values.forEach { it.wipe() }
+        ratchets.clear()
         sharedKeys.clear()
+        groupManager.destroyAll()
+        pendingQueue.clear()
+        _pendingCount.value = 0
 
         _isDiscovering.value = false
         _peers.value = emptyMap()
@@ -247,57 +318,354 @@ class BleMeshEngine private constructor(private val context: Context) {
         val peer = knownPeers[peerNodeId]
             ?: throw BleMeshException.UnknownPeer(peerNodeId)
 
-        val session = _sessionMap[peerNodeId]
-            ?: throw BleMeshException.SessionNotFound(peerNodeId)
-
-        if (!session.isActive) {
-            throw BleMeshException.SessionNotFound("Sesión no activa")
+        val sent = sendEncryptedPayload(peer, peerNodeId, MessageType.TEXT, text.toByteArray(Charsets.UTF_8))
+        if (sent) {
+            _sessionMap[peerNodeId]?.addMessage(text, isFromLocal = true)
+            Log.i(TAG, "Mensaje enviado a peer: ${peer.fingerprint}")
+        } else {
+            Log.w(TAG, "Envío parcial — fragmentos en cola para ${peer.fingerprint}")
         }
+    }
 
-        val encryptionKey = sharedKeys[peerNodeId]
-            ?: throw BleMeshException.EncryptionError("Clave de sesión no disponible")
+    /**
+     * Envía un archivo a un peer: cifrado E2E, un mensaje FILE_MANIFEST
+     * con el manifest y un mensaje FILE_CHUNK por trozo. El receptor
+     * reensambla, verifica SHA-256 y entrega vía [setOnFileReceived].
+     *
+     * Los trozos perdidos (peer desconectado a mitad) quedan en la cola
+     * store-and-forward y se reintentan solos; la recepción es reanudable
+     * porque los chunks llevan fileId+índice y el receptor puede pedir
+     * solo los que falten ([missingFileChunks]).
+     *
+     * @return el manifest creado (fileId = primeros 8 bytes del SHA-256)
+     * @throws BleMeshException si el peer es desconocido o no hay clave
+     * @throws IllegalArgumentException si el archivo excede los límites
+     */
+    suspend fun sendFile(peerNodeId: String, name: String, data: ByteArray): FileTransferManager.Manifest {
+        val peer = knownPeers[peerNodeId]
+            ?: throw BleMeshException.UnknownPeer(peerNodeId)
+
+        val manifest = fileTransfer.createManifest(name, data)
 
         withContext(Dispatchers.IO) {
-            // ═══ 1. Cifrar el mensaje ═══
-            val plaintext = text.toByteArray(Charsets.UTF_8)
-            val headerBytes = "text".toByteArray() // Header simplificado para AAD
+            sendEncryptedPayload(peer, peerNodeId, MessageType.FILE_MANIFEST, fileTransfer.manifestBytes(manifest))
+            for (index in 0 until manifest.chunkCount) {
+                sendEncryptedPayload(
+                    peer, peerNodeId, MessageType.FILE_CHUNK,
+                    fileTransfer.chunkBytes(manifest, data, index)
+                )
+            }
+            _sessionMap[peerNodeId]?.addMessage(
+                "\uD83D\uDCCE ${manifest.name} (${manifest.size} B)", isFromLocal = true
+            )
+        }
+        Log.i(TAG, "Archivo encolado/enviado a ${peer.fingerprint}: ${manifest.name} (${manifest.chunkCount} chunks)")
+        return manifest
+    }
 
-            val encrypted = MeshEncryptor.encrypt(plaintext, encryptionKey, headerBytes)
+    /**
+     * Cifra y envía un payload E2E (texto, manifest o chunk de archivo)
+     * por el canal GATT, con store-and-forward si el peer no está
+     * conectado. Devuelve true si todos los fragmentos se enviaron o
+     * quedaron en cola.
+     */
+    private suspend fun sendEncryptedPayload(
+        peer: PeerNode,
+        peerNodeId: String,
+        type: MessageType,
+        plaintext: ByteArray
+    ): Boolean {
+        val staticKey = sharedKeys[peerNodeId]
+            ?: throw BleMeshException.EncryptionError("Clave de sesión no disponible")
 
-            // ═══ 2. Serializar ═══
-            val serialized = encrypted.toBytes()
+        return withContext(Dispatchers.IO) {
+            // AAD: binda el ciphertext al tipo, emisor y destinatario del
+            // header. Debe coincidir EXACTAMENTE con el receptor: impide que
+            // un MITM reenvuelva el payload en otra cabecera (suplantación
+            // de remitente o redirección a otro destinatario).
+            val headerBytes = com.zilch.blemesh.encryption.MeshPayloadCodec.payloadAad(type, myNodeId, peerNodeId)
 
-            // ═══ 3. Fragmentar para BLE ═══
-            val chunks = MessageChunker.chunk(serialized, peer.negotiatedMtu)
+            // Con contacto QR v2 se usa ratchet simétrico: clave distinta
+            // por mensaje, la anterior se borra (forward secrecy)
+            val ratchet = getOrCreateRatchet(peer, staticKey)
+            val ratchetKey = ratchet?.nextSendKey()
+            val encryptionKey = ratchetKey
+                ?.let { javax.crypto.spec.SecretKeySpec(it.second, "AES") }
+                ?: staticKey
 
-            Log.d(TAG, "Mensaje cifrado: ${plaintext.size}B → ${serialized.size}B → ${chunks.size} chunks")
+            val encrypted = MeshEncryptor.encrypt(
+                plaintext, encryptionKey, headerBytes,
+                ratchetCounter = ratchetKey?.first
+            )
+            sendFragments(peer, peerNodeId, type, encrypted.toBytes())
+        }
+    }
 
-            // ═══ 4. Crear mensaje mesh ═══
+    /**
+     * Firma, fragmenta y envía (o encola) un payload YA cifrado: con
+     * clave de sesión (texto/archivos) o clave de grupo (GROUP_MSG).
+     * Devuelve true si todo se envió o quedó en cola.
+     */
+    private suspend fun sendFragments(
+        peer: PeerNode,
+        peerNodeId: String,
+        type: MessageType,
+        payload: ByteArray
+    ): Boolean {
+        return withContext(Dispatchers.IO) {
+            // Fragmentar dejando sitio al header mesh dentro del MTU
+            val headerLen = MeshMessage(
+                senderNodeId = myNodeId,
+                recipientNodeId = peerNodeId,
+                type = type,
+                encryptedPayload = null
+            ).serializeHeader().size
+            val chunkPayload = maxOf(40, peer.negotiatedMtu - 3 - headerLen)
+            val chunks = MessageChunker.chunk(payload, chunkPayload + 3)
+
+            val unsignedMessage = MeshMessage(
+                senderNodeId = myNodeId,
+                recipientNodeId = peerNodeId,
+                type = type,
+                totalChunks = chunks.size,
+                encryptedPayload = payload
+            )
+            // Firma Ed25519 del emisor sobre header lógico + payload cifrado
+            val meshMessage = mySigningPrivateKeyBytes
+                ?.let { unsignedMessage.copy(signature = MessageSigner.sign(unsignedMessage.signatureInput(), it)) }
+                ?: unsignedMessage
+
+            val session = _sessionMap[peerNodeId]
+
+            // Si el peer no está conectado → store-and-forward
+            if (session == null || !session.isActive) {
+                queuePackets(peerNodeId, meshMessage, chunks)
+                Log.i(TAG, "Peer no conectado — mensaje en cola (${chunks.size} chunks)")
+                return@withContext true
+            }
+
+            var allSent = true
+            for ((index, chunk) in chunks.withIndex()) {
+                val chunkMsg = meshMessage.copy(chunkIndex = index, totalChunks = chunks.size)
+                val chunkHeader = chunkMsg.serializeHeader()
+
+                val sent = gattClient.writeCharacteristic(
+                    peer.bleAddress,
+                    BleConfig.MESSAGE_CHARACTERISTIC_UUID,
+                    chunkHeader + chunk
+                )
+                if (!sent) {
+                    allSent = false
+                    queuePackets(peerNodeId, meshMessage, chunks.drop(index), index)
+                    break
+                }
+            }
+            allSent
+        }
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    //  API PÚBLICA — GRUPOS CIFRADOS
+    // ═══════════════════════════════════════════════════════════════════
+
+    /**
+     * Crea un grupo cifrado: genera la clave de grupo, la distribuye
+     * cifrada a cada miembro (GROUP_KEY_WRAP por ECDH X25519) y la
+     * guarda en el GroupManager.
+     *
+     * Solo pueden crear grupos contactos QR v2 (con clave X25519) y el
+     * nodo local debe tener identidad X25519 (misma condición).
+     *
+     * @return nodeId → sobre enviado; miembros sin X25519 o no conocidos
+     *         quedan fuera (honestidad: no se notifican como añadidos)
+     * @throws BleMeshException.EncryptionError si no hay identidad X25519
+     */
+    suspend fun createGroup(groupId: String, name: String, memberNodeIds: List<String>): Map<String, ByteArray> {
+        val adminPriv = myX25519PrivateKeyBytes
+            ?: throw BleMeshException.EncryptionError("Identidad X25519 no disponible (se requiere QR v2)")
+
+        val pubs = memberNodeIds.mapNotNull { id ->
+            knownPeers[id]?.x25519PublicKeyBytes?.let { id to it }
+        }.toMap()
+        if (pubs.isEmpty()) {
+            throw BleMeshException.EncryptionError("Ningún miembro tiene clave X25519 (QR v1 no soporta grupos)")
+        }
+
+        val created = groupManager.createGroup(groupId, name, myNodeId, adminPriv, myX25519PublicKeyBytes, pubs)
+            ?: throw BleMeshException.EncryptionError("No se pudo crear el grupo (límites o argumentos)")
+        val wraps = created.second
+
+        withContext(Dispatchers.IO) {
+            for ((memberId, wrap) in wraps) {
+                val peer = knownPeers[memberId] ?: continue
+                val gid = groupId.toByteArray(Charsets.UTF_8)
+                val payload = ByteArray(1 + gid.size + 32 + wrap.size)
+                payload[0] = gid.size.toByte()
+                gid.copyInto(payload, 1)
+                peer.x25519PublicKeyBytes!!.copyInto(payload, 1 + gid.size)
+                wrap.copyInto(payload, 1 + gid.size + 32)
+                sendFragments(peer, memberId, MessageType.GROUP_KEY_WRAP, payload)
+            }
+        }
+        Log.i(TAG, "Grupo creado: $name (${wraps.size}/${memberNodeIds.size} miembros con clave distribuida)")
+        return wraps
+    }
+
+    /**
+     * Envía un mensaje cifrado de grupo a todos los miembros conocidos.
+     * El payload viaja cifrado con la clave de grupo (AES-GCM con AAD de
+     * contexto); los miembros lo verifican con la misma clave.
+     *
+     * @return número de miembros a los que se envió (o quedó en cola)
+     */
+    suspend fun sendGroupMessage(groupId: String, text: String): Int {
+        val payload = groupManager.encryptMessage(groupId, text, myNodeId)
+            ?: throw BleMeshException.EncryptionError("Grupo desconocido o no inicializado")
+
+        var sent = 0
+        withContext(Dispatchers.IO) {
+            for (memberId in groupManager.membersOf(groupId)) {
+                if (memberId == myNodeId) continue
+                val peer = knownPeers[memberId] ?: continue
+                if (sendFragments(peer, memberId, MessageType.GROUP_MSG, payload)) sent++
+            }
+        }
+        return sent
+    }
+
+    /** Abandona y destruye criptográficamente un grupo local */
+    fun leaveGroup(groupId: String): Boolean = groupManager.destroy(groupId)
+
+    /**
+     * Encola paquetes serializados para entrega posterior (store-and-forward).
+     */
+    private fun queuePackets(
+        peerNodeId: String,
+        meshMessage: MeshMessage,
+        chunks: List<ByteArray>,
+        startIndex: Int = 0
+    ) {
+        val queue = pendingQueue.getOrPut(peerNodeId) {
+            java.util.Collections.synchronizedList(mutableListOf<ByteArray>())
+        }
+        synchronized(queue) {
+            for ((index, chunk) in chunks.withIndex()) {
+                // totalChunks del mensaje ORIGINAL (chunks puede venir
+                // truncado con drop() tras un fallo parcial de envío)
+                val chunkMsg = meshMessage.copy(
+                    chunkIndex = startIndex + index,
+                    totalChunks = meshMessage.totalChunks
+                )
+                queue.add(chunkMsg.serializeHeader() + chunk)
+            }
+            while (queue.size > MAX_PENDING_PACKETS_PER_PEER) {
+                queue.removeAt(0)
+            }
+        }
+        _pendingCount.value = pendingQueue.values.sumOf { it.size }
+    }
+
+    /**
+     * Intenta entregar la cola pendiente de un peer ya conectado.
+     */
+    private fun flushPending(peerNodeId: String) {
+        val peer = knownPeers[peerNodeId] ?: return
+        val session = _sessionMap[peerNodeId] ?: return
+        if (!session.isActive) return
+
+        val queue = pendingQueue[peerNodeId] ?: return
+        val toSend = synchronized(queue) { queue.toList() }
+        if (toSend.isEmpty()) return
+
+        val failed = mutableListOf<ByteArray>()
+        for (packet in toSend) {
+            val sent = gattClient.writeCharacteristic(
+                peer.bleAddress,
+                BleConfig.MESSAGE_CHARACTERISTIC_UUID,
+                packet
+            )
+            if (!sent) failed.add(packet)
+        }
+
+        synchronized(queue) {
+            queue.clear()
+            queue.addAll(failed)
+        }
+        if (failed.isEmpty()) {
+            pendingQueue.remove(peerNodeId, queue)
+        }
+        _pendingCount.value = pendingQueue.values.sumOf { it.size }
+
+        if (toSend.isNotEmpty() && failed.isEmpty()) {
+            Log.i(TAG, "Store-and-forward: ${toSend.size} paquetes entregados a ${peer.fingerprint}")
+        }
+    }
+
+    /**
+     * Bucle periódico que reintenta la entrega de colas pendientes.
+     */
+    private fun startPendingFlushLoop() {
+        engineScope?.launch {
+            while (isActive) {
+                delay(PENDING_FLUSH_INTERVAL_MS)
+                try {
+                    pendingQueue.keys.toList().forEach { flushPending(it) }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Error en flush de cola pendiente: ${e.message}")
+                }
+            }
+        }
+    }
+
+    /**
+     * Envía un chunk de audio cifrado al peer durante una llamada de voz.
+     * Usa el mismo canal GATT marcado como MessageType.AUDIO y va directo
+     * al receptor (sin router ni deduplicación, para minimizar latencia).
+     *
+     * @param peerNodeId NodeId del destinatario
+     * @param encryptedChunk Audio ya cifrado con la clave de llamada
+     * @throws BleMeshException si el peer es desconocido
+     */
+    suspend fun sendAudioChunk(peerNodeId: String, encryptedChunk: ByteArray) {
+        val peer = knownPeers[peerNodeId]
+            ?: throw BleMeshException.UnknownPeer(peerNodeId)
+
+        withContext(Dispatchers.IO) {
             val meshMessage = MeshMessage(
                 senderNodeId = myNodeId,
                 recipientNodeId = peerNodeId,
-                type = MessageType.TEXT,
-                totalChunks = chunks.size,
-                encryptedPayload = serialized
+                type = MessageType.AUDIO,
+                encryptedPayload = encryptedChunk
             )
-
-            // ═══ 5. Enviar cada chunk ═══
-            for ((index, chunk) in chunks.withIndex()) {
-                val chunkMsg = meshMessage.copy(chunkIndex = index)
-                val headerBytes2 = chunkMsg.serializeHeader()
-
-                gattClient.writeCharacteristic(
-                    peer.bleAddress,
-                    BleConfig.MESSAGE_CHARACTERISTIC_UUID,
-                    headerBytes2 + chunk
-                )
-            }
-
-            // ═══ 6. Registrar en la sesión ═══
-            session.addMessage(text, isFromLocal = true)
-
-            Log.i(TAG, "Mensaje enviado a peer: ${peer.fingerprint}")
+            gattClient.writeCharacteristic(
+                peer.bleAddress,
+                BleConfig.MESSAGE_CHARACTERISTIC_UUID,
+                meshMessage.serializeHeader() + encryptedChunk
+            )
         }
+    }
+
+    /**
+     * Registra el listener de audio recibido por BLE.
+     * Pasar null para desregistrar.
+     */
+    fun setOnAudioReceived(listener: ((senderNodeId: String, encryptedChunk: ByteArray) -> Unit)?) {
+        onAudioReceived = listener
+    }
+
+    /**
+     * Clave AES-256 para cifrar llamadas de voz con un peer.
+     * Se deriva de forma determinista del secreto compartido con ese peer,
+     * así ambos extremos obtienen la misma clave sin intercambiar
+     * material sensible por el aire.
+     *
+     * @return Clave de llamada, o null si no hay secreto compartido con el peer
+     */
+    fun getVoiceCallKey(peerNodeId: String): SecretKey? {
+        val shared = sharedKeys[peerNodeId] ?: return null
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(VOICE_CALL_KEY_LABEL.toByteArray(Charsets.UTF_8) + shared.encoded)
+        return javax.crypto.spec.SecretKeySpec(digest, "AES")
     }
 
     /**
@@ -312,12 +680,14 @@ class BleMeshEngine private constructor(private val context: Context) {
         peerNodeId: String,
         fingerprint: String,
         publicKeyBytes: ByteArray,
-        temporaryAddress: String
+        temporaryAddress: String,
+        x25519PublicKeyBytes: ByteArray? = null
     ) {
         val peer = PeerNode(
             nodeId = peerNodeId,
             fingerprint = fingerprint,
             publicKeyBytes = publicKeyBytes,
+            x25519PublicKeyBytes = x25519PublicKeyBytes,
             bleAddress = temporaryAddress,
             temporaryAddress = temporaryAddress
         )
@@ -325,11 +695,23 @@ class BleMeshEngine private constructor(private val context: Context) {
         knownPeers[peerNodeId] = peer
         _peers.value = knownPeers.toMap()
 
-        // Derivar clave de cifrado compartida
-        val sharedKey = MeshEncryptor.deriveSharedKey(
-            myPublicKeyBytes, publicKeyBytes,
-            myNodeId, peerNodeId
-        )
+        // Derivar clave de cifrado compartida.
+        // Con X25519 del peer (QR v2) se usa ECDH real; sin él, la
+        // derivación legacy sobre claves públicas (ambos extremos
+        // eligen el mismo camino: depende solo de los QR intercambiados).
+        val sharedKey = if (x25519PublicKeyBytes != null && myX25519PrivateKeyBytes != null) {
+            MeshEncryptor.deriveSharedKeyEcdh(
+                myX25519PrivateKeyBytes!!, x25519PublicKeyBytes,
+                myPublicKeyBytes, publicKeyBytes,
+                myNodeId, peerNodeId
+            )
+        } else {
+            Log.w(TAG, "Contacto sin clave X25519 (QR v1) — derivación legacy sobre claves públicas")
+            MeshEncryptor.deriveSharedKey(
+                myPublicKeyBytes, publicKeyBytes,
+                myNodeId, peerNodeId
+            )
+        }
         sharedKeys[peerNodeId] = sharedKey
 
         Log.i(TAG, "Peer conocido añadido: $fingerprint")
@@ -355,6 +737,68 @@ class BleMeshEngine private constructor(private val context: Context) {
         onSessionClosed = listener
     }
 
+    /** Registra el listener de confirmaciones de entrega (ACK E2E) */
+    fun setOnDeliveryAck(listener: ((acknowledgedMessageId: String, fromNodeId: String) -> Unit)?) {
+        onDeliveryAck = listener
+    }
+
+    /** Registra el listener de archivos recibidos completos (SHA-256 verificado) */
+    fun setOnFileReceived(
+        listener: ((senderNodeId: String, manifest: FileTransferManager.Manifest, data: ByteArray) -> Unit)?
+    ) {
+        onFileReceived = listener
+    }
+
+    /** Estado de la transferencia entrante de un archivo, si está en curso */
+    fun incomingFileManifest(fileId: String): FileTransferManager.Manifest? =
+        fileTransfer.manifestOf(fileId)
+
+    /** Chunks pendientes de una transferencia entrante (reanudación) */
+    fun missingFileChunks(fileId: String): List<Int>? = fileTransfer.missingChunks(fileId)
+
+    /** Registra el listener de mensajes de grupo descifrados */
+    fun setOnGroupMessage(
+        listener: ((groupId: String, senderNodeId: String, senderFingerprint: String, text: String) -> Unit)?
+    ) {
+        onGroupMessage = listener
+    }
+
+    /** Nombres de los grupos conocidos: (groupId → nombre) */
+    fun knownGroups(): Map<String, String> =
+        groupManager.groupIds.associateWith { groupManager.group(it)?.name ?: it }
+
+    /** Miembros de un grupo */
+    fun groupMembers(groupId: String): Set<String> = groupManager.membersOf(groupId)
+
+    /** Clave de grupo exportable para persistencia cifrada (SQLCipher) */
+    fun exportGroupKey(groupId: String): ByteArray? = groupManager.exportGroupKey(groupId)
+
+    /** NodeId del admin de un grupo (validación de wraps al restaurar) */
+    fun groupAdminNodeId(groupId: String): String? = groupManager.group(groupId)?.adminNodeId
+
+    /** Restaura un grupo desde persistencia cifrada (clave + admin) */
+    fun importGroupKey(groupId: String, name: String, adminNodeId: String, key: ByteArray): Boolean =
+        groupManager.importGroupKey(groupId, name, adminNodeId, key)
+
+    /** Cambia el rol adaptativo del nodo en la malla */
+    fun setNodeRole(role: com.zilch.blemesh.mesh.NodeRole) {
+        meshRouter?.setRole(role)
+    }
+
+    /** Activa/desactiva la retransmisión de mensajes de terceros */
+    fun setRelayEnabled(enabled: Boolean) {
+        if (enabled) meshRouter?.enableRelay() else meshRouter?.disableRelay()
+    }
+
+    /** Bloquea a un nodo: no recibe su tráfico ni lo retransmite */
+    fun blockNode(nodeId: String) {
+        meshRouter?.blockNode(nodeId)
+    }
+
+    fun unblockNode(nodeId: String) {
+        meshRouter?.unblockNode(nodeId)
+    }
+
     // ════════════════════════════════════════════════════════════════
     //  LÓGICA INTERNA
     // ════════════════════════════════════════════════════════════════
@@ -367,8 +811,10 @@ class BleMeshEngine private constructor(private val context: Context) {
         if (peer != null) {
             peer.rssi = rssi
             peer.markSeen()
-            // Conectar si no estamos conectados
-            if (peer.connectionState == PeerNode.ConnectionState.DISCOVERED) {
+            // Conectar si no estamos conectados (o reintentar tras desconexión)
+            if (peer.connectionState == PeerNode.ConnectionState.DISCOVERED ||
+                peer.connectionState == PeerNode.ConnectionState.DISCONNECTED
+            ) {
                 peer.connectionState = PeerNode.ConnectionState.CONNECTING
                 connectToPeer(peer)
             }
@@ -400,13 +846,50 @@ class BleMeshEngine private constructor(private val context: Context) {
 
                 Log.i(TAG, "Iniciando conexion BLE con peer")
 
-                // La conexión real se gestiona a través de GattClientManager callbacks
-                // onConnectionStateChanged → PeerNode.ConnectionState.CONNECTED
-                // onServicesDiscovered → discovery de servicios
-                // onMessageReceived → procesamiento de mensajes
+                val connected = try {
+                    gattClient.connectToDevice(device).await()
+                } catch (e: Exception) {
+                    Log.w(TAG, "Conexión BLE fallida: ${e.message}")
+                    false
+                }
+                if (!connected) {
+                    peer.connectionState = PeerNode.ConnectionState.DISCONNECTED
+                    _peers.value = knownPeers.toMap()
+                    return@launch
+                }
+                peer.markSeen()
 
+                // Descubrir servicios y esperar el callback GATT
+                val discovered = withTimeoutOrNull(BleConfig.CONNECTION_TIMEOUT_MS) {
+                    val deferred = CompletableDeferred<Boolean>()
+                    serviceDiscoveryDeferreds[peer.bleAddress] = deferred
+                    gattClient.discoverServices(peer.bleAddress)
+                    try {
+                        deferred.await()
+                    } finally {
+                        serviceDiscoveryDeferreds.remove(peer.bleAddress)
+                    }
+                } ?: false
+                if (!discovered) {
+                    Log.w(TAG, "Descubrimiento de servicios GATT fallido")
+                    gattClient.disconnect(peer.bleAddress)
+                    peer.connectionState = PeerNode.ConnectionState.DISCONNECTED
+                    _peers.value = knownPeers.toMap()
+                    return@launch
+                }
+
+                // Negociar MTU y habilitar notificaciones de mensajes
+                gattClient.requestMtu(peer.bleAddress, BleConfig.DESIRED_MTU)
+                peer.negotiatedMtu = BleConfig.DESIRED_MTU
+                gattClient.enableNotifications(peer.bleAddress, BleConfig.MESSAGE_CHARACTERISTIC_UUID)
+
+                // Sesión activa → peer alcanzable + flush de cola pendiente
+                activateSession(peer)
+
+                Log.i(TAG, "Conexión BLE establecida con ${peer.fingerprint}")
             } catch (e: Exception) {
                 peer.connectionState = PeerNode.ConnectionState.DISCONNECTED
+                _peers.value = knownPeers.toMap()
                 Log.e(TAG, "Error al conectar con peer: ${e.message}")
             }
         }
@@ -415,10 +898,20 @@ class BleMeshEngine private constructor(private val context: Context) {
     private fun setupGattServerCallbacks() {
         gattServer.onDeviceConnected = { device ->
             Log.d(TAG, "Dispositivo conectado como cliente")
+            val peer = knownPeers.values.find { it.bleAddress == device.address }
+            if (peer != null) {
+                activateSession(peer)
+            }
         }
 
         gattServer.onDeviceDisconnected = { device ->
             Log.d(TAG, "Dispositivo cliente desconectado")
+            val peer = knownPeers.values.find { it.bleAddress == device.address }
+            if (peer != null) {
+                peer.connectionState = PeerNode.ConnectionState.DISCONNECTED
+                closeSession(peer.nodeId)
+                _peers.value = knownPeers.toMap()
+            }
         }
 
         gattServer.onMessageReceived = { device, data ->
@@ -435,9 +928,73 @@ class BleMeshEngine private constructor(private val context: Context) {
             handleIncomingDataFromPeer(address, data)
         }
 
-        gattClient.onServicesDiscovered = { address, services ->
+        gattClient.onServicesDiscovered = { address, _ ->
             Log.d(TAG, "Servicios descubiertos del peer")
+            serviceDiscoveryDeferreds[address]?.complete(true)
         }
+
+        gattClient.onConnectionStateChanged = { address, newState ->
+            val peer = knownPeers.values.find { it.bleAddress == address }
+            when (newState) {
+                BluetoothProfile.STATE_CONNECTED -> peer?.markSeen()
+                BluetoothProfile.STATE_DISCONNECTED -> {
+                    if (peer != null) {
+                        peer.connectionState = PeerNode.ConnectionState.DISCONNECTED
+                        closeSession(peer.nodeId)
+                        _peers.value = knownPeers.toMap()
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Retransmite un mensaje del mesh hacia los peers candidatos
+     * seleccionados por el router (multihop real).
+     *
+     * El relay no descifra nada: reenvía el frame intacto
+     * (header + payload cifrado) tal y como lo recibió.
+     */
+    private fun relayMessageToPeers(message: MeshMessage, candidates: Collection<PeerNode>) {
+        relayMessageToPeers(listOf(message), candidates)
+    }
+
+    private fun relayMessageToPeers(messages: List<MeshMessage>, candidates: Collection<PeerNode>) {
+        for (message in messages) {
+            val payload = message.encryptedPayload ?: continue
+            val frame = message.serializeHeader() + payload
+            for (peer in candidates) {
+                val session = _sessionMap[peer.nodeId]
+                if (session == null || !session.isActive) continue
+                try {
+                    gattClient.writeCharacteristic(
+                        peer.bleAddress,
+                        BleConfig.MESSAGE_CHARACTERISTIC_UUID,
+                        frame
+                    )
+                } catch (e: Exception) {
+                    Log.w(TAG, "No se pudo retransmitir a ${peer.nodeId.take(8)}: ${e.message}")
+                }
+            }
+        }
+    }
+
+    /**
+     * Envía un ACK de entrega al emisor de un mensaje.
+     * El payload del ACK es el messageId original en claro:
+     * no contiene contenido, solo confirmación de llegada.
+     */
+    private fun sendDeliveryAck(originalMessage: MeshMessage) {
+        val ack = MeshMessage(
+            senderNodeId = myNodeId,
+            recipientNodeId = originalMessage.senderNodeId,
+            type = MessageType.ACK,
+            ttl = BleConfig.MAX_MESH_TTL,
+            encryptedPayload = originalMessage.messageId.toByteArray(Charsets.UTF_8)
+        )
+        val peers = knownPeers.values.filter { it.nodeId != myNodeId }
+        if (peers.isEmpty()) return
+        relayMessageToPeers(ack, peers)
     }
 
     private fun handleIncomingMessage(device: BluetoothDevice, data: ByteArray) {
@@ -460,6 +1017,27 @@ class BleMeshEngine private constructor(private val context: Context) {
                 }
                 val meshMessage = MeshMessage.deserialize(data)
 
+                // ═══ PASO 1.4: ACK de entrega ═══
+                // El payload es el messageId original; notificar y terminar
+                if (meshMessage.type == MessageType.ACK) {
+                    val ackedId = meshMessage.encryptedPayload
+                        ?.toString(Charsets.UTF_8) ?: return@launch
+                    onDeliveryAck?.invoke(ackedId, peer.nodeId)
+                    return@launch
+                }
+
+                // ═══ PASO 1.5: Audio de llamada de voz — entrega directa ═══
+                // Va cifrado con la clave de llamada (derivada del secreto
+                // compartido); no pasa por el router para minimizar latencia.
+                if (meshMessage.type == MessageType.AUDIO) {
+                    val payload = meshMessage.encryptedPayload
+                    if (payload != null) {
+                        peer.markSeen()
+                        onAudioReceived?.invoke(peer.nodeId, payload)
+                    }
+                    return@launch
+                }
+
                 // ═══ PASO 2: Router mesh — deduplicación + TTL + enrutamiento ═══
                 val router = meshRouter ?: return@launch
                 val processed = router.processReceivedMessage(meshMessage, knownPeers)
@@ -468,21 +1046,93 @@ class BleMeshEngine private constructor(private val context: Context) {
                     return@launch
                 }
 
-                // ═══ PASO 3: Descifrar y entregar ═══
+                // ═══ PASO 3: Reensamblar chunks, descifrar y entregar ═══
+                val serialized = com.zilch.blemesh.encryption.MeshPayloadCodec.reassemble(meshMessage) ?: return@launch
+
+                // ═══ PASO 3.0: Grupos cifrados — clave de grupo, no de sesión ═══
+                if (meshMessage.type == MessageType.GROUP_KEY_WRAP ||
+                    meshMessage.type == MessageType.GROUP_MSG
+                ) {
+                    handleGroupPayload(meshMessage, serialized)
+                    return@launch
+                }
+
                 val encryptionKey = sharedKeys[peer.nodeId] ?: return@launch
+                val encryptedPayload = MeshEncryptor.EncryptedPayload.fromBytes(serialized)
 
-                val rawPayload = meshMessage.encryptedPayload ?: return@launch
-                val encryptedPayload = MeshEncryptor.EncryptedPayload.fromBytes(rawPayload)
-                val headerBytes = meshMessage.type.name.toByteArray(Charsets.UTF_8)
+                // ═══ PASO 3.1: Verificar firma del emisor si trae ═══
+                // Una firma inválida NO se procesa jamás: impide suplantar
+                // al emisor aunque la clave de sesión esté comprometida
+                val fullMessage = meshMessage.copy(encryptedPayload = serialized)
+                if (fullMessage.signature != null &&
+                    !MessageSigner.verify(fullMessage, peer.publicKeyBytes)
+                ) {
+                    Log.w(TAG, "Firma inválida — mensaje descartado")
+                    return@launch
+                }
 
-                val plaintext = MeshEncryptor.decrypt(encryptedPayload, encryptionKey, headerBytes)
+                // Con contador de ratchet, derivar la clave de ese mensaje
+                val messageKey = if (encryptedPayload.counter != null) {
+                    val ratchet = ratchets[peer.nodeId] ?: return@launch
+                    try {
+                        javax.crypto.spec.SecretKeySpec(
+                            ratchet.receiveKey(encryptedPayload.counter), "AES"
+                        )
+                    } catch (e: IllegalStateException) {
+                        Log.w(TAG, "Mensaje demasiado antiguo para el ratchet — descartado")
+                        return@launch
+                    }
+                } else {
+                    encryptionKey
+                }
+
+                val headerBytes = com.zilch.blemesh.encryption.MeshPayloadCodec.payloadAad(
+                    meshMessage.type,
+                    meshMessage.senderNodeId,
+                    meshMessage.recipientNodeId
+                )
+
+                val plaintext = MeshEncryptor.decrypt(encryptedPayload, messageKey, headerBytes)
+
+                // ═══ PASO 4: Archivos — manifest y chunks van al gestor ═══
+                when (meshMessage.type) {
+                    MessageType.FILE_MANIFEST -> {
+                        val manifest = fileTransfer.onManifest(plaintext)
+                        if (manifest == null) {
+                            Log.w(TAG, "FILE_MANIFEST rechazado (malformado o límites alcanzados)")
+                        } else {
+                            Log.i(TAG, "Transferencia entrante: ${manifest.name} (${manifest.size} B, ${manifest.chunkCount} chunks)")
+                        }
+                        sendDeliveryAck(meshMessage)
+                        return@launch
+                    }
+                    MessageType.FILE_CHUNK -> {
+                        sendDeliveryAck(meshMessage)
+                        if (plaintext.size >= 8) {
+                            val fileId = plaintext.copyOfRange(0, 8)
+                                .joinToString("") { "%02x".format(it) }
+                            val manifest = fileTransfer.manifestOf(fileId)
+                            val complete = fileTransfer.onChunk(plaintext)
+                            if (complete != null && manifest != null) {
+                                Log.i(TAG, "Archivo completo y verificado: ${manifest.name}")
+                                onFileReceived?.invoke(peer.nodeId, manifest, complete)
+                            }
+                        }
+                        return@launch
+                    }
+                    else -> {}
+                }
+
                 val text = String(plaintext, Charsets.UTF_8)
 
-                // Entregar a la sesión
-                val session = _sessionMap[peer.nodeId]
-                if (session != null && session.isActive) {
+                // Entregar a la sesión (creándola si es el primer mensaje entrante)
+                val session = activateSession(peer)
+                if (session.isActive) {
                     session.addMessage(text, isFromLocal = false)
                     onMessageReceived?.invoke(session, text)
+
+                    // Confirmación de entrega final al emisor (ACK E2E)
+                    sendDeliveryAck(meshMessage)
                 }
 
             } catch (e: Exception) {
@@ -496,6 +1146,71 @@ class BleMeshEngine private constructor(private val context: Context) {
         // TODO: Implementar handshake y control del mesh
     }
 
+    /**
+     * Procesa GROUP_KEY_WRAP y GROUP_MSG: cifrado de grupo (no de
+     * sesión). La clave pública X25519 del admin viaja en el wrap y se
+     * valida criptográficamente al hacer unwrap.
+     */
+    private fun handleGroupPayload(meshMessage: MeshMessage, payload: ByteArray) {
+        val senderNodeId = meshMessage.senderNodeId
+
+        // Autenticidad: firma Ed25519 del emisor obligatoria en grupos
+        if (meshMessage.signature == null) {
+            Log.w(TAG, "Mensaje de grupo sin firma — descartado")
+            return
+        }
+        // El remitente debe ser un contacto verificado por QR: sin clave
+        // pública Ed25519 no hay verificación posible y el mensaje se
+        // rechaza (no se procesa tráfico de grupo de nodos desconocidos).
+        val senderPub = knownPeers[senderNodeId]?.publicKeyBytes
+        if (senderPub == null) {
+            Log.w(TAG, "Mensaje de grupo de nodo no verificado — descartado")
+            return
+        }
+        if (!MessageSigner.verify(meshMessage.copy(encryptedPayload = payload), senderPub)) {
+            Log.w(TAG, "Firma de grupo inválida — mensaje descartado")
+            return
+        }
+
+        when (meshMessage.type) {
+            MessageType.GROUP_KEY_WRAP -> {
+                val myPriv = myX25519PrivateKeyBytes
+                if (myPriv == null) {
+                    Log.w(TAG, "GROUP_KEY_WRAP sin identidad X25519 local")
+                    return
+                }
+                if (payload.size < 2 + 32 + com.zilch.crypto.group.GroupCrypto.NONCE_SIZE) {
+                    Log.w(TAG, "GROUP_KEY_WRAP truncado")
+                    return
+                }
+                val gidLen = payload[0].toInt() and 0xFF
+                if (gidLen == 0 || payload.size < 1 + gidLen + 32) {
+                    Log.w(TAG, "GROUP_KEY_WRAP malformado")
+                    return
+                }
+                val groupId = String(payload, 1, gidLen, Charsets.UTF_8)
+                val adminPub = payload.copyOfRange(1 + gidLen, 1 + gidLen + 32)
+                val wrapped = payload.copyOfRange(1 + gidLen + 32, payload.size)
+                if (groupManager.acceptKeyWrap(groupId, wrapped, adminPub, senderNodeId, myPriv)) {
+                    Log.i(TAG, "Clave de grupo aceptada: $groupId (admin ${senderNodeId.take(8)})")
+                } else {
+                    Log.w(TAG, "GROUP_KEY_WRAP rechazado para $groupId")
+                }
+            }
+            MessageType.GROUP_MSG -> {
+                val envelope = groupManager.decryptMessage(payload, senderNodeId)
+                if (envelope == null) {
+                    Log.w(TAG, "GROUP_MSG no descifrable (grupo desconocido, sin clave o manipulado)")
+                    return
+                }
+                val fingerprint = knownPeers[senderNodeId]?.fingerprint ?: ""
+                onGroupMessage?.invoke(envelope.groupId, senderNodeId, fingerprint, envelope.text)
+                sendDeliveryAck(meshMessage)
+            }
+            else -> {}
+        }
+    }
+
     private fun buildPeerInfoData(nodeId: String, publicKeyBytes: ByteArray): ByteArray {
         val nodeIdBytes = nodeId.toByteArray(Charsets.UTF_8)
         val buffer = java.nio.ByteBuffer.allocate(4 + nodeIdBytes.size + publicKeyBytes.size)
@@ -505,12 +1220,48 @@ class BleMeshEngine private constructor(private val context: Context) {
         return buffer.array()
     }
 
+    /**
+     * Ratchet simétrico del par, creado solo cuando ambos extremos tienen
+     * X25519 (QR v2): la raíz de la cadena parte del secreto ECDH real.
+     * Con contactos QR v1 se sigue usando la clave estática de sesión.
+     */
+    private fun getOrCreateRatchet(peer: PeerNode, staticKey: SecretKey): SessionRatchet? {
+        if (peer.x25519PublicKeyBytes == null || myX25519PrivateKeyBytes == null) return null
+        return ratchets.getOrPut(peer.nodeId) {
+            SessionRatchet.create(staticKey.encoded, myNodeId, peer.nodeId)
+        }
+    }
+
     private fun createSession(peer: PeerNode): NearbyChatSession {
         val session = NearbyChatSession(peer = peer)
         session.state = NearbyChatSession.SessionState.HANDSHAKING
         _sessionMap[peer.nodeId] = session
         _activeSessions.value = _sessionMap.values.toList()
         onSessionCreated?.invoke(session)
+        return session
+    }
+
+    /**
+     * Activa (o reactiva) la sesión con un peer conectado.
+     * Marca el peer como alcanzable y libera su cola store-and-forward.
+     */
+    private fun activateSession(peer: PeerNode): NearbyChatSession {
+        val session = _sessionMap[peer.nodeId] ?: createSession(peer)
+        if (!session.isActive) {
+            session.state = NearbyChatSession.SessionState.ACTIVE
+        }
+        peer.connectionState = PeerNode.ConnectionState.CONNECTED
+        peer.markSeen()
+        _peers.value = knownPeers.toMap()
+        flushPending(peer.nodeId)
+
+        // Si veníamos de actuar como nodo de almacenamiento para este peer,
+        // entregarle ahora los mensajes cifrados que conservábamos
+        val stored = meshRouter?.drainStoredMessages(peer.nodeId).orEmpty()
+        if (stored.isNotEmpty()) {
+            Log.i(TAG, "Entregando ${stored.size} mensajes diferidos a ${peer.nodeId.take(8)}")
+            relayMessageToPeers(stored, listOf(peer))
+        }
         return session
     }
 

@@ -72,3 +72,6 @@
 -keepclassmembers class * {
     @androidx.compose.runtime.Composable <methods>;
 }
+
+# Concatenación de strings de Kotlin con invokedynamic (JDK 9+)
+-dontwarn java.lang.invoke.StringConcatFactory

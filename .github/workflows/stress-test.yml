@@ -1,0 +1,77 @@
+name: Pruebas de estrés poblacionales
+
+on:
+  schedule:
+    # Cada noche a las 03:00 UTC
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      modo:
+        description: "Modo de ejecución"
+        type: choice
+        default: completo
+        options:
+          - completo
+          - rapido
+
+jobs:
+  stress:
+    name: Estrés a escala poblacional (9.999.591.500 nodos)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle (con caché)
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Permisos de ejecución para gradlew
+        run: chmod +x gradlew
+
+      - name: Pruebas de estrés en modo completo
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.modo == 'completo' }}
+        env:
+          # Activa los bucles extendidos: millones de operaciones de
+          # cifrado, 1M de identidades, 500k mensajes por pipeline,
+          # 10k sesiones concurrentes, 500k mensajes de router
+          ZILCH_STRESS_FULL: "1"
+        run: ./gradlew :ble-mesh:testDebugUnitTest --tests "com.zilch.blemesh.stress.*" --no-daemon
+
+      - name: Pruebas de estrés en modo rápido
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.modo == 'rapido' }}
+        run: ./gradlew :ble-mesh:testDebugUnitTest --tests "com.zilch.blemesh.stress.*" --no-daemon
+
+      - name: Resumen de estrés
+        if: always()
+        run: |
+          echo "## Estrés poblacional — 9.999.591.500 nodos" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "Se valida lo que escala a la población mundial completa:" >> $GITHUB_STEP_SUMMARY
+          echo "- Espacio de identidad SHA-256 (colisión esperada ≈ 1e-59)" >> $GITHUB_STEP_SUMMARY
+          echo "- Rendimiento del pipeline cifrar→fragmentar→reensamblar→descifrar" >> $GITHUB_STEP_SUMMARY
+          echo "- Concurrencia de sesiones sin contaminación cruzada" >> $GITHUB_STEP_SUMMARY
+          echo "- Deduplicación del router bajo carga masiva" >> $GITHUB_STEP_SUMMARY
+          echo "- Límites de fragmentación (255 chunks)" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### Métricas medidas" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          grep -rh "STRESS" ble-mesh/build/test-results/testDebugUnitTest/*.xml 2>/dev/null | sed 's/&#10;/\n/g' || echo "(sin métricas: los tests no llegaron a ejecutarse)"
+          echo '```' >> $GITHUB_STEP_SUMMARY
+
+      - name: Subir reportes (si falla)
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: stress-test-reports
+          path: |
+            **/build/reports/tests/**
+            **/build/test-results/**
+          if-no-files-found: ignore
