@@ -2,6 +2,7 @@ package com.zilch.crypto.storage
 
 import android.content.Context
 import android.util.Log
+import com.zilch.crypto.keys.SecureMemory
 import net.sqlcipher.Cursor
 import net.sqlcipher.database.SQLiteDatabase
 import java.io.File
@@ -53,20 +54,24 @@ object EncryptedStorage {
         }
 
         // Derivar passphrase de la semilla de identidad
-        passphraseBytes = derivePassphrase(identitySeed)
+        val passphrase = derivePassphrase(identitySeed)
 
         val dbPath = File(context.filesDir, DB_NAME)
 
         SQLiteDatabase.loadLibs(context)
 
-        // SQLCipher 4.x: openDatabase con passphrase como String
-        val passphraseStr = String(passphraseBytes!!, Charsets.UTF_8)
+        // SQLCipher 4.x: abrir con passphrase como byte[] para poder
+        // borrarla de RAM de forma determinista (un String no se puede limpiar)
         database = SQLiteDatabase.openDatabase(
             dbPath.absolutePath,
-            passphraseStr,
+            passphrase,
             null,
             SQLiteDatabase.CREATE_IF_NECESSARY
         )
+
+        // La librería copia la clave internamente; limpiar nuestra copia
+        SecureMemory.wipe(passphrase)
+        passphraseBytes = null
 
         database?.execSQL("PRAGMA cipher_compatibility = 4")
         database?.execSQL("PRAGMA cipher_page_size = 4096")

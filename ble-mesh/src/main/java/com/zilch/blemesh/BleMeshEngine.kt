@@ -18,6 +18,7 @@ import com.zilch.blemesh.message.MessageChunker
 import com.zilch.blemesh.message.MessageType
 import com.zilch.blemesh.mesh.MeshRouter
 import com.zilch.blemesh.mesh.PeerNode
+import com.zilch.blemesh.pow.ProofOfWork
 import com.zilch.blemesh.scanning.BleScanner
 import com.zilch.blemesh.session.NearbyChatSession
 import kotlinx.coroutines.*
@@ -116,6 +117,10 @@ class BleMeshEngine private constructor(private val context: Context) {
     @Volatile
     private var myPublicKeyBytes: ByteArray = ByteArray(0)
 
+    /** Semilla privada Ed25519 local — nunca se transmite, solo para ECDH */
+    @Volatile
+    private var myIdentitySeed: ByteArray = ByteArray(0)
+
     private var engineScope: CoroutineScope? = null
 
     /** Estado de discovery */
@@ -146,10 +151,16 @@ class BleMeshEngine private constructor(private val context: Context) {
      * @param scope CoroutineScope del componente propietario
      * @param nodeId NodeId del nodo local (SHA-256 de su clave pública)
      * @param publicKeyBytes Clave pública Ed25519 del nodo local
+     * @param identitySeed Semilla privada Ed25519 local (32 bytes) — necesaria
+     *                     para el acuerdo ECDH X25519 con cada peer
      */
-    fun start(scope: CoroutineScope, nodeId: String, publicKeyBytes: ByteArray) {
+    fun start(scope: CoroutineScope, nodeId: String, publicKeyBytes: ByteArray, identitySeed: ByteArray) {
+        require(identitySeed.size == 32) {
+            "La semilla de identidad debe tener 32 bytes"
+        }
         myNodeId = nodeId
         myPublicKeyBytes = publicKeyBytes
+        myIdentitySeed = identitySeed.copyOf()
 
         engineScope = CoroutineScope(scope.coroutineContext + SupervisorJob())
 
@@ -185,6 +196,7 @@ class BleMeshEngine private constructor(private val context: Context) {
         _sessionMap.values.forEach { it.close() }
         _sessionMap.clear()
         sharedKeys.clear()
+        myIdentitySeed.fill(0)
 
         _isDiscovering.value = false
         _peers.value = emptyMap()
@@ -272,13 +284,19 @@ class BleMeshEngine private constructor(private val context: Context) {
 
             Log.d(TAG, "Mensaje cifrado: ${plaintext.size}B → ${serialized.size}B → ${chunks.size} chunks")
 
-            // ═══ 4. Crear mensaje mesh ═══
-            val meshMessage = MeshMessage(
+            // ═══ 4. Crear mensaje mesh (con Proof-of-Work anti-DDoS) ═══
+            val baseMessage = MeshMessage(
                 senderNodeId = myNodeId,
                 recipientNodeId = peerNodeId,
                 type = MessageType.TEXT,
                 totalChunks = chunks.size,
                 encryptedPayload = serialized
+            )
+            val meshMessage = baseMessage.copy(
+                powNonce = ProofOfWork.solve(
+                    baseMessage.powChallenge(),
+                    BleConfig.POW_DIFFICULTY_BITS
+                )
             )
 
             // ═══ 5. Enviar cada chunk ═══
@@ -296,7 +314,7 @@ class BleMeshEngine private constructor(private val context: Context) {
             // ═══ 6. Registrar en la sesión ═══
             session.addMessage(text, isFromLocal = true)
 
-            Log.i(TAG, "Mensaje enviado a peer: ${peer.fingerprint}")
+            Log.i(TAG, "Mensaje enviado a peer: ${peer.fingerprint.take(8)}…")
         }
     }
 
@@ -325,14 +343,15 @@ class BleMeshEngine private constructor(private val context: Context) {
         knownPeers[peerNodeId] = peer
         _peers.value = knownPeers.toMap()
 
-        // Derivar clave de cifrado compartida
+        // Derivar clave de cifrado compartida mediante ECDH X25519 real
+        // (requiere la semilla privada local, no solo claves públicas)
         val sharedKey = MeshEncryptor.deriveSharedKey(
-            myPublicKeyBytes, publicKeyBytes,
+            myIdentitySeed, publicKeyBytes,
             myNodeId, peerNodeId
         )
         sharedKeys[peerNodeId] = sharedKey
 
-        Log.i(TAG, "Peer conocido añadido: $fingerprint")
+        Log.i(TAG, "Peer conocido añadido: ${fingerprint.take(8)}…")
     }
 
     // ════════════════════════════════════════════════════════════════
@@ -459,6 +478,17 @@ class BleMeshEngine private constructor(private val context: Context) {
                     return@launch
                 }
                 val meshMessage = MeshMessage.deserialize(data)
+
+                // ═══ PASO 1.5: Verificar Proof-of-Work del emisor ═══
+                if (!ProofOfWork.verify(
+                        meshMessage.powChallenge(),
+                        meshMessage.powNonce,
+                        BleConfig.POW_DIFFICULTY_BITS
+                    )
+                ) {
+                    Log.w(TAG, "Mensaje con PoW inválido — descartado")
+                    return@launch
+                }
 
                 // ═══ PASO 2: Router mesh — deduplicación + TTL + enrutamiento ═══
                 val router = meshRouter ?: return@launch

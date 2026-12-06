@@ -124,6 +124,21 @@ object BleConfig {
     const val MAX_CONCURRENT_CONNECTIONS = 3
 
     /**
+     * Tamaño máximo aceptado para una escritura GATT entrante (bytes).
+     * Cubre el header mesh (~186 bytes) + chunk máximo (512 bytes).
+     * Escrituras mayores se rechazan con GATT_INVALID_ATTRIBUTE_LENGTH.
+     */
+    const val MAX_INCOMING_WRITE_BYTES = 1024
+
+    /**
+     * Tamaño máximo de un mensaje mesh reensamblado (bytes).
+     * 255 chunks × 509 bytes de payload = ~130 KB como máximo absoluto;
+     * se limita por debajo para evitar agotamiento de memoria ante
+     * paquetes maliciosos.
+     */
+    const val MAX_MESSAGE_BYTES = 131_072
+
+    /**
      * Intervalo de limpieza de peers desconectados (ms).
      */
     const val PEER_CLEANUP_INTERVAL_MS = 30_000L
@@ -151,6 +166,12 @@ object BleConfig {
      * Tamaño de la etiqueta GCM en bytes.
      */
     const val GCM_TAG_SIZE = 16
+
+    /**
+     * Bits en cero exigidos al Proof-of-Work de cada mensaje mesh.
+     * 0 = desactivado. Subir a 20-24 activa el anti-DDoS (ver ProofOfWork).
+     */
+    const val POW_DIFFICULTY_BITS = 0
 
     /**
      * Algoritmo de derivación de claves.

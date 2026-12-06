@@ -46,6 +46,8 @@ class SessionKeyRatchet(
     private val localPublicKey: ByteArray,
     /** Clave pública del peer (32 bytes Ed25519) */
     private val peerPublicKey: ByteArray,
+    /** Semilla privada Ed25519 local (32 bytes) — necesaria para ECDH X25519 */
+    private val localSeed: ByteArray,
     /** NodeId local */
     private val localNodeId: String,
     /** NodeId del peer */
@@ -101,7 +103,7 @@ class SessionKeyRatchet(
         sendNonceBase = initialMaterial.sendNonceBase
         receiveNonceBase = initialMaterial.receiveNonceBase
 
-        Log.i(TAG, "SessionKeyRatchet inicializado para peer $peerNodeId")
+        Log.i(TAG, "SessionKeyRatchet inicializado para peer ${peerNodeId.take(16)}…")
     }
 
     /**
@@ -138,6 +140,9 @@ class SessionKeyRatchet(
                 val offset = 8
                 val nonce = data.copyOfRange(offset, offset + NONCE_SIZE)
                 val keyIdLen = data[offset + NONCE_SIZE].toInt() and 0xFF
+                if (offset + NONCE_SIZE + 1 + keyIdLen > data.size) {
+                    throw IllegalArgumentException("keyId excede el tamaño del payload")
+                }
                 val keyId = String(data.copyOfRange(offset + NONCE_SIZE + 1, offset + NONCE_SIZE + 1 + keyIdLen))
                 val ciphertext = data.copyOfRange(offset + NONCE_SIZE + 1 + keyIdLen, data.size)
                 return EncryptedResult(ciphertext, nonce, counter, keyId)
@@ -213,6 +218,9 @@ class SessionKeyRatchet(
 
         val currentKey = receivingKey
         val fullCiphertext = result.ciphertext
+        if (fullCiphertext.size <= GCM_TAG_SIZE) {
+            throw IllegalArgumentException("Ciphertext demasiado corto para contener el tag GCM")
+        }
         val ciphertext = fullCiphertext.copyOfRange(0, fullCiphertext.size - GCM_TAG_SIZE)
         val tag = fullCiphertext.copyOfRange(fullCiphertext.size - GCM_TAG_SIZE, fullCiphertext.size)
 
@@ -253,17 +261,19 @@ class SessionKeyRatchet(
     // ═══ Derivación de claves ═══
 
     private fun deriveInitialKeyMaterial(): KeyMaterial {
-        // IKM = SHA-256(localPub || peerPub)
-        val ikm = MessageDigest.getInstance("SHA-256").digest(
-            localPublicKey + peerPublicKey
-        )
-        // Salt = SHA-256("zilch-session-v1" || localNodeId || peerNodeId)
+        // IKM = X25519(scalar(seed_local), u(pub_peer)) — ECDH real:
+        // solo computable por quien posee una de las claves privadas
+        val ikm = X25519Agreement.ikmFromIdentity(localSeed, peerPublicKey)
+
+        // Salt con orden canónico de nodeIds (derivación simétrica)
+        val (idLow, idHigh) = X25519Agreement.canonicalOrder(localNodeId, peerNodeId)
         val salt = MessageDigest.getInstance("SHA-256").digest(
-            "zilch-session-v1".toByteArray() +
-                    localNodeId.toByteArray() + peerNodeId.toByteArray()
+            "zilch-session-v2".toByteArray() +
+                    idLow.toByteArray() + idHigh.toByteArray()
         )
 
         val prk = hmacSha256(salt, ikm)
+        ikm.fill(0)
         val rootKeyBytes = hkdfExpand(prk, "root".toByteArray(), KEY_SIZE)
         val sendingKeyBytes = hkdfExpand(prk, "sending".toByteArray(), KEY_SIZE)
         val receivingKeyBytes = hkdfExpand(prk, "receiving".toByteArray(), KEY_SIZE)

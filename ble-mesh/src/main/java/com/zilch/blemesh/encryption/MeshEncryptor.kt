@@ -32,32 +32,21 @@ import javax.crypto.spec.SecretKeySpec
  * - **Rendimiento:** GCM es eficiente en hardware (ARM AES instructions).
  * - **Estándar ampliamente auditado:** Usado en TLS 1.3, Signal, WhatsApp.
  *
- * DERIVACIÓN DE CLAVE:
- * Dado que Ed25519 no soporta intercambio de claves (ECDH), derivamos
- * la clave simétrica de cifrado usando:
+ * DERIVACIÓN DE CLAVE (X25519 ECDH real):
+ * La clave simétrica se deriva de un acuerdo ECDH X25519 usando la
+ * clave privada local y la clave pública del peer ([X25519Agreement]):
  *
  *   key = HKDF-SHA256(
- *     ikm = SHA-256(senderPubKey || receiverPubKey),
- *     salt = SHA-256("zilch-ble-mesh-v1" || senderNodeId || receiverNodeId),
- *     info = "zilch-ble-message-encryption",
+ *     ikm = X25519(clamp(SHA-512(seed_local)), u(pub_peer)),
+ *     salt = SHA-256("zilch-ble-mesh-v2" || nodeA || nodeB),
+ *     info = "zilch-ble-message-encryption-v2",
  *     length = 32
  *   )
  *
- * Este es un KDF determinístico: dadas las mismas dos claves públicas,
- * siempre produce la misma clave de cifrado. No es un ECDH real,
- * pero proporciona confidencialidad contra un adversario que no
- * posea ninguna de las dos claves públicas.
- *
- * LIMITACIÓN HONESTA:
- * Este enfoque NO es equivalente a ECDH. Un adversario que conozca
- * ambas claves públicas (que son, recordemos, intercambiadas vía QR
- * en proximidad física) podría derivar la misma clave. La seguridad
- * real del canal BLE depende de la proximidad física: el adversario
- * debe estar dentro del rango BLE (~10m) Y conocer ambas claves públicas.
- *
- * Para un cifrado verdaderamente seguro contra este escenario,
- * se recomienda usar X25519 ECDH (disponible en Bouncy Castle)
- * como extensión futura de este módulo.
+ * El IKM solo puede calcularlo quien posea una de las claves privadas.
+ * Un observador con ambas claves públicas NO puede derivarlo.
+ * Los identificadores de nodo se ordenan canónicamente para que la
+ * derivación sea simétrica (misma clave en ambos extremos).
  */
 object MeshEncryptor {
 
@@ -106,6 +95,11 @@ object MeshEncryptor {
                 val keyIdLengthOffset = tagOffset + BleConfig.GCM_TAG_SIZE
                 val keyIdLength = data[keyIdLengthOffset].toInt() and 0xFF
                 val keyIdOffset = keyIdLengthOffset + 1
+                if (keyIdOffset + keyIdLength > data.size) {
+                    throw BleMeshException.MessageCorrupted(
+                        "keyId excede el tamaño del payload"
+                    )
+                }
                 val keyId = String(data.copyOfRange(keyIdOffset, keyIdOffset + keyIdLength))
                 val ciphertextOffset = keyIdOffset + keyIdLength
                 val ciphertext = data.copyOfRange(ciphertextOffset, data.size)
@@ -116,43 +110,50 @@ object MeshEncryptor {
     }
 
     /**
-     * Deriva una clave AES-256 a partir de las claves públicas de ambos peers.
+     * Deriva una clave AES-256 mediante ECDH X25519 real.
      *
-     * @param senderPublicKeyBytes Clave pública del emisor (32 bytes)
-     * @param receiverPublicKeyBytes Clave pública del receptor (32 bytes)
-     * @param senderNodeId NodeId del emisor
-     * @param receiverNodeId NodeId del receptor
-     * @return SecretKey AES-256 derivada
+     * @param localIdentitySeed Semilla privada Ed25519 local (32 bytes)
+     * @param peerPublicKeyBytes Clave pública Ed25519 del peer (32 bytes)
+     * @param localNodeId NodeId local
+     * @param peerNodeId NodeId del peer
+     * @return SecretKey AES-256 derivada (idéntica en ambos extremos)
+     * @throws BleMeshException.EncryptionError si el acuerdo ECDH falla
      */
     fun deriveSharedKey(
-        senderPublicKeyBytes: ByteArray,
-        receiverPublicKeyBytes: ByteArray,
-        senderNodeId: String,
-        receiverNodeId: String
+        localIdentitySeed: ByteArray,
+        peerPublicKeyBytes: ByteArray,
+        localNodeId: String,
+        peerNodeId: String
     ): SecretKey {
-        // Paso 1: Material de entrada = SHA-256(pubKey_sender || pubKey_receiver)
-        val ikm = MessageDigest.getInstance("SHA-256").digest(
-            senderPublicKeyBytes + receiverPublicKeyBytes
-        )
+        return try {
+            // Paso 1: IKM = X25519(scalar(seed_local), u(pub_peer))
+            val ikm = X25519Agreement.ikmFromIdentity(
+                localIdentitySeed, peerPublicKeyBytes
+            )
 
-        // Paso 2: Salt = SHA-256("zilch-ble-mesh-v1" || senderNodeId || receiverNodeId)
-        val salt = MessageDigest.getInstance("SHA-256").digest(
-            "zilch-ble-mesh-v1".toByteArray() +
-            senderNodeId.toByteArray() + receiverNodeId.toByteArray()
-        )
+            // Paso 2: Salt con orden canónico de nodeIds (derivación simétrica)
+            val (idLow, idHigh) = X25519Agreement.canonicalOrder(localNodeId, peerNodeId)
+            val salt = MessageDigest.getInstance("SHA-256").digest(
+                "zilch-ble-mesh-v2".toByteArray() +
+                idLow.toByteArray() + idHigh.toByteArray()
+            )
 
-        // Paso 3: HKDF-SHA256 (simplificado con HMAC chain)
-        val prk = hmacSha256(salt, ikm)
+            // Paso 3: HKDF-SHA256 (simplificado con HMAC chain)
+            val prk = hmacSha256(salt, ikm)
 
-        // Paso 4: Expandir a 32 bytes (256 bits) para AES-256
-        val keyMaterial = hkdfExpand(prk, "zilch-ble-message-encryption".toByteArray(), 32)
+            // Paso 4: Expandir a 32 bytes (256 bits) para AES-256
+            val keyMaterial = hkdfExpand(prk, "zilch-ble-message-encryption-v2".toByteArray(), 32)
 
-        // Generar keyId para identificar la clave usada
-        val keyId = MessageDigest.getInstance("SHA-256").digest(keyMaterial)
-            .take(8)
-            .joinToString("") { String.format("%02x", it) }
+            ikm.fill(0)
+            prk.fill(0)
 
-        return SecretKeySpec(keyMaterial, "AES")
+            SecretKeySpec(keyMaterial, "AES")
+        } catch (e: BleMeshException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Error derivando clave compartida: ${e.message}")
+            throw BleMeshException.EncryptionError(cause = e)
+        }
     }
 
     /**
