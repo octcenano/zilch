@@ -103,10 +103,9 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
         // Initialize encrypted storage for message persistence
         try {
-            // ⚠ La passphrase de SQLCipher debe derivar del SEED PRIVADO,
-            // nunca de la clave pública (que se comparte por QR/advertising)
-            val seed = cryptoEngine.identityManager.currentIdentity.seed
-            EncryptedStorage.initialize(application, seed)
+            // La passphrase es aleatoria y persiste envuelta con el Keystore:
+            // los chats sobreviven a reinicios y a la rotación de identidad
+            EncryptedStorage.initialize(application)
             loadPersistedMessages()
         } catch (e: Exception) {
             Log.e("HomeViewModel", "Error init storage: ${e.message}")
