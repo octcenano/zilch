@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import com.zilch.crypto.keys.SecureMemory
 import net.sqlcipher.Cursor
 import net.sqlcipher.database.SQLiteDatabase
 import java.io.File
@@ -67,12 +68,13 @@ object EncryptedStorage {
 
         // SQLCipher 4.x: abrir con passphrase como byte[] para poder
         // borrarla de RAM de forma determinista (un String no se puede limpiar).
-        // La sobrecarga con byte[] requiere SQLiteDatabaseHook explícito.
+        // La única sobrecarga con byte[] requiere hook y error handler.
         database = SQLiteDatabase.openDatabase(
             dbPath.absolutePath,
             passphrase,
             null,
             SQLiteDatabase.CREATE_IF_NECESSARY,
+            null,
             null
         )
 
