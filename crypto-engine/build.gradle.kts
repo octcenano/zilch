@@ -7,6 +7,9 @@ android {
     namespace = "com.zilch.crypto"
     compileSdk = 34
 
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
     defaultConfig {
         minSdk = 26
         targetSdk = 34
@@ -72,5 +75,7 @@ dependencies {
     // ═══ Testing ═══
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.7.3")
+    // org.json real para los tests JVM (el stub de android.jar devuelve null)
+    testImplementation("org.json:json:20231013")
     androidTestImplementation("androidx.test.ext:junit:1.1.5")
 }

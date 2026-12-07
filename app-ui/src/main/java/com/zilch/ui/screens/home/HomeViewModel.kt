@@ -103,8 +103,9 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
         // Initialize encrypted storage for message persistence
         try {
-            val seed = cryptoEngine.identityManager.currentIdentity.publicKeyBytes
-            EncryptedStorage.initialize(application, seed)
+            // La passphrase es aleatoria y persiste envuelta con el Keystore:
+            // los chats sobreviven a reinicios y a la rotación de identidad
+            EncryptedStorage.initialize(application)
             loadPersistedMessages()
         } catch (e: Exception) {
             Log.e("HomeViewModel", "Error init storage: ${e.message}")
@@ -176,8 +177,8 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
             delay(600L) // Esperar a que CryptoEngine genere la identidad
             try {
                 val nodeId = cryptoEngine.getCurrentNodeId()
-                val publicKeyBytes = cryptoEngine.identityManager.currentIdentity.publicKeyBytes
-                bleEngine.start(viewModelScope, nodeId, publicKeyBytes)
+                val identity = cryptoEngine.identityManager.currentIdentity
+                bleEngine.start(viewModelScope, nodeId, identity.publicKeyBytes, identity.seed)
 
                 // Observar peers descubiertos
                 launch {
@@ -190,7 +191,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
                 // Callback: peer descubierto
                 bleEngine.setOnPeerDiscovered { peer ->
-                    Log.i("HomeViewModel", "Peer descubierto: ${peer.fingerprint}")
+                    Log.i("HomeViewModel", "Peer descubierto: ${peer.fingerprint.take(8)}…")
                 }
 
                 // Callback: mensaje recibido
@@ -324,7 +325,7 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                     temporaryAddress = contact.addresses.firstOrNull() ?: ""
                 )
                 _peers.value = bleEngine.peers.value.values.toList()
-                Log.i("HomeViewModel", "Contacto añadido: ${contact.fingerprint}")
+                Log.i("HomeViewModel", "Contacto añadido: ${contact.fingerprint.take(8)}…")
 
                 // Añadir a personas de confianza
                 val existing = _trustedContacts.value.find { it.fingerprint == contact.fingerprint }

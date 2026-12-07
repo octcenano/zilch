@@ -2,7 +2,6 @@ package com.zilch.blemesh.encryption
 
 import android.util.Log
 import java.security.MessageDigest
-import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.Mac
 import javax.crypto.SecretKey
@@ -10,42 +9,38 @@ import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 /**
- * SessionKeyRatchet — Implementación simplificada de Double Ratchet.
+ * SessionKeyRatchet — Cifrado de sesión con claves deterministas por contador.
  *
- * ═══════════════════════════════════════════════════════════════════════════
- *  POR QUÉ DOUBLE RATCHET
- * ═══════════════════════════════════════════════════════════════════════════
+ * ═══════════════════════════════════════════════════════════════════════
+ *  DISEÑO
+ * ═══════════════════════════════════════════════════════════════════════
  *
- * Signal usa Double Ratchet para lograr:
+ * La clave raíz (rootKey) se establece una vez por sesión mediante ECDH
+ * X25519 real (solo computable por quienes poseen las claves privadas).
  *
- * 1. **Forward Secrecy** — Si la clave actual se compromete, los mensajes
- *    pasados siguen protegidos porque cada mensaje usa una clave diferente.
+ * Cada mensaje usa una clave derivada de forma DETERMINISTA:
  *
- * 2. **Future Secrecy** — Si una clave pasada se compromete, los mensajes
- *    futuros siguen protegidos porque la clave se renueva en cada mensaje.
+ *   clave(msg)  = HMAC-SHA256(rootKey, "<dirección>|key|<contador>")
+ *   nonce(msg)  = HMAC-SHA256(rootKey, "<dirección>|nonce|<contador>")[0..11]
  *
- * Este es el estándar de oro para mensajería cifrada. Sin esto, un
- * atacante que obtenga UNA clave puede descifrar TODOS los mensajes.
+ * donde <dirección> es un rol canónico ("low" / "high") según el orden de
+ * los nodeIds. Ambas partes derivan las mismas claves de forma simétrica
+ * y los nonces nunca se reutilizan entre direcciones.
  *
- * ═══════════════════════════════════════════════════════════════════════════
- *  IMPLEMENTACIÓN SIMPLIFICADA
- * ═══════════════════════════════════════════════════════════════════════════
+ * VENTAJAS frente a un ratchet en cadena:
+ * - Un mensaje perdido NO desincroniza la sesión: cada clave depende solo
+ *   de (rootKey, dirección, contador).
+ * - Forward secrecy entre sesiones: ratchetSession() renueva rootKey.
  *
- * Esta implementación usa:
- *
- * 1. **Sending Chain** — Clave derivada por cada mensaje enviado
- * 2. **Receiving Chain** — Clave derivada por cada mensaje recibido
- * 3. **DH Ratchet** — Nueva ronda de DH cuando cambia el emisor
- * 4. **KDF Chain** — HKDF para derivar claves de sesión
- *
- * No es un Double Ratchet completo (falta X3DH para el handshak inicial),
- * pero proporciona forward secrecy real entre sesiones BLE.
+ * Protección anti-replay: conjunto de nonces vistos + contador.
  */
 class SessionKeyRatchet(
     /** Clave pública local (32 bytes Ed25519) */
     private val localPublicKey: ByteArray,
     /** Clave pública del peer (32 bytes Ed25519) */
     private val peerPublicKey: ByteArray,
+    /** Semilla privada Ed25519 local (32 bytes) — necesaria para ECDH X25519 */
+    private val localSeed: ByteArray,
     /** NodeId local */
     private val localNodeId: String,
     /** NodeId del peer */
@@ -56,35 +51,27 @@ class SessionKeyRatchet(
         private const val KEY_SIZE = 32
         private const val NONCE_SIZE = 12
         private const val GCM_TAG_SIZE = 16
+        private const val LABEL_LOW = "low"
+        private const val LABEL_HIGH = "high"
     }
 
-    /** Contador de mensajes enviados (para derivar claves de envío) */
+    /** Contador de mensajes enviados */
     @Volatile
     private var sendCounter: Long = 0
 
-    /** Contador de mensajes recibidos (para derivar claves de recepción) */
+    /** Contador de mensajes recibidos */
     @Volatile
     private var receiveCounter: Long = 0
 
-    /** Clave de sesión actual (se renueva periódicamente) */
+    /** Clave raíz de sesión (renovada en cada ratchet de sesión) */
     @Volatile
     private var rootKey: SecretKey
 
-    /** Clave de la cadena de envío */
-    @Volatile
-    private var sendingKey: SecretKey
+    /** Rol canónico de envío: "low" o "high" */
+    private val sendLabel: String
 
-    /** Clave de la cadena de recepción */
-    @Volatile
-    private var receivingKey: SecretKey
-
-    /** Nonce base para mensajes enviados */
-    @Volatile
-    private var sendNonceBase: ByteArray
-
-    /** Nonce base para mensajes recibidos */
-    @Volatile
-    private var receiveNonceBase: ByteArray
+    /** Rol canónico de recepción: el opuesto al de envío */
+    private val recvLabel: String
 
     /** Nonces vistos (para detectar replay attacks) */
     private val seenNonces = mutableSetOf<String>()
@@ -93,15 +80,32 @@ class SessionKeyRatchet(
     var onKeyRatchet: (() -> Unit)? = null
 
     init {
-        // Derivar claves iniciales del intercambio DH
-        val initialMaterial = deriveInitialKeyMaterial()
-        rootKey = initialMaterial.rootKey
-        sendingKey = initialMaterial.sendingKey
-        receivingKey = initialMaterial.receivingKey
-        sendNonceBase = initialMaterial.sendNonceBase
-        receiveNonceBase = initialMaterial.receiveNonceBase
+        // IKM = X25519(scalar(seed_local), u(pub_peer)) — ECDH real:
+        // solo computable por quien posee una de las claves privadas
+        val ikm = X25519Agreement.ikmFromIdentity(localSeed, peerPublicKey)
 
-        Log.i(TAG, "SessionKeyRatchet inicializado para peer $peerNodeId")
+        // Salt simétrico: claves públicas en orden canónico de nodeIds
+        // (ambas partes deben derivar exactamente el mismo salt)
+        val idOrderedFirst = X25519Agreement.canonicalOrder(localNodeId, peerNodeId).first
+        val (pubFirst, pubSecond) = if (localNodeId == idOrderedFirst) {
+            localPublicKey to peerPublicKey
+        } else {
+            peerPublicKey to localPublicKey
+        }
+        val salt = MessageDigest.getInstance("SHA-256").digest(
+            "zilch-session-v2".toByteArray() +
+                    pubFirst + pubSecond
+        )
+
+        val prk = hmacSha256(salt, ikm)
+        ikm.fill(0)
+        rootKey = SecretKeySpec(hkdfExpand(prk, "root".toByteArray(), KEY_SIZE), "AES")
+
+        val (idLow, _) = X25519Agreement.canonicalOrder(localNodeId, peerNodeId)
+        sendLabel = if (localNodeId == idLow) LABEL_LOW else LABEL_HIGH
+        recvLabel = if (localNodeId == idLow) LABEL_HIGH else LABEL_LOW
+
+        Log.i(TAG, "SessionKeyRatchet inicializado para peer ${peerNodeId.take(16)}… (rol=$sendLabel)")
     }
 
     /**
@@ -138,6 +142,9 @@ class SessionKeyRatchet(
                 val offset = 8
                 val nonce = data.copyOfRange(offset, offset + NONCE_SIZE)
                 val keyIdLen = data[offset + NONCE_SIZE].toInt() and 0xFF
+                if (offset + NONCE_SIZE + 1 + keyIdLen > data.size) {
+                    throw IllegalArgumentException("keyId excede el tamaño del payload")
+                }
                 val keyId = String(data.copyOfRange(offset + NONCE_SIZE + 1, offset + NONCE_SIZE + 1 + keyIdLen))
                 val ciphertext = data.copyOfRange(offset + NONCE_SIZE + 1 + keyIdLen, data.size)
                 return EncryptedResult(ciphertext, nonce, counter, keyId)
@@ -146,15 +153,15 @@ class SessionKeyRatchet(
     }
 
     /**
-     * Cifra un mensaje con la clave de sesión actual.
-     * La clave se renueva automáticamente después de cada cifrado.
+     * Cifra un mensaje con la clave determinista de su contador de envío.
      *
      * @param plaintext Datos a cifrar
      * @return EncryptedResult con ciphertext, nonce y counter
      */
     fun encrypt(plaintext: ByteArray): EncryptedResult {
-        val currentKey = sendingKey
-        val currentNonce = deriveNonce(sendNonceBase, sendCounter)
+        val counter = sendCounter
+        val currentKey = messageKey(sendLabel, counter)
+        val currentNonce = messageNonce(sendLabel, counter)
         val keyId = deriveKeyId(currentKey)
 
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
@@ -164,30 +171,25 @@ class SessionKeyRatchet(
             GCMParameterSpec(GCM_TAG_SIZE * 8, currentNonce)
         )
         val encrypted = cipher.doFinal(plaintext)
-        val ciphertext = encrypted.copyOfRange(0, encrypted.size - GCM_TAG_SIZE)
-        val tag = encrypted.copyOfRange(encrypted.size - GCM_TAG_SIZE, encrypted.size)
 
-        val result = EncryptedResult(
-            ciphertext = ciphertext + tag,
+        sendCounter++
+
+        Log.d(TAG, "Mensaje enviado #$counter (rol=$sendLabel)")
+        return EncryptedResult(
+            ciphertext = encrypted,
             nonce = currentNonce,
-            counter = sendCounter,
+            counter = counter,
             keyId = keyId
         )
-
-        // ═══ RATCHET: Renovar clave después de cada envío ═══
-        sendCounter++
-        ratchetSendingKey()
-
-        Log.d(TAG, "Mensaje enviado #$sendCounter, clave renovada")
-        return result
     }
 
     /**
-     * Descifra un mensaje con la clave de sesión actual.
+     * Descifra un mensaje con la clave determinista de su contador.
+     * Un mensaje perdido no desincroniza la sesión.
      *
      * @param result EncryptedResult recibido
      * @return ByteArray con los datos descifrados
-     * @throws Exception si el counter es menor que el esperado (replay)
+     * @throws SecurityException si el mensaje ya fue visto (replay)
      * @throws Exception si la verificación GCM falla (manipulación)
      */
     fun decrypt(result: EncryptedResult): ByteArray {
@@ -205,16 +207,15 @@ class SessionKeyRatchet(
             }
         }
 
-        // ═══ FORWARD SECRECY CHECK ═══
         if (result.counter < receiveCounter) {
-            // Mensaje con counter antiguo — podría ser replay o reordenamiento
             Log.w(TAG, "Mensaje con counter antiguo: ${result.counter} < $receiveCounter")
         }
 
-        val currentKey = receivingKey
-        val fullCiphertext = result.ciphertext
-        val ciphertext = fullCiphertext.copyOfRange(0, fullCiphertext.size - GCM_TAG_SIZE)
-        val tag = fullCiphertext.copyOfRange(fullCiphertext.size - GCM_TAG_SIZE, fullCiphertext.size)
+        if (result.ciphertext.size <= GCM_TAG_SIZE) {
+            throw IllegalArgumentException("Ciphertext demasiado corto para contener el tag GCM")
+        }
+
+        val currentKey = messageKey(recvLabel, result.counter)
 
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(
@@ -222,119 +223,45 @@ class SessionKeyRatchet(
             currentKey,
             GCMParameterSpec(GCM_TAG_SIZE * 8, result.nonce)
         )
-        val plaintext = cipher.doFinal(ciphertext + tag)
+        val plaintext = cipher.doFinal(result.ciphertext)
 
-        // ═══ RATCHET: Renovar clave después de cada recepción ═══
         receiveCounter = maxOf(receiveCounter, result.counter + 1)
-        ratchetReceivingKey()
 
-        Log.d(TAG, "Mensaje recibido #${result.counter}, clave renovada")
+        Log.d(TAG, "Mensaje recibido #${result.counter} (rol=$recvLabel)")
         return plaintext
     }
 
     /**
-     * Renueva la sesión completamente (nueva ronda DH).
+     * Renueva la sesión completamente (nueva rootKey).
      * Llamar cuando el peer genera una nueva identidad.
      */
     fun ratchetSession() {
-        val newMaterial = deriveNewKeyMaterial()
-        rootKey = newMaterial.rootKey
-        sendingKey = newMaterial.sendingKey
-        receivingKey = newMaterial.receivingKey
-        sendNonceBase = newMaterial.sendNonceBase
-        receiveNonceBase = newMaterial.receiveNonceBase
+        rootKey = SecretKeySpec(
+            hmacSha256(rootKey.encoded, "session-ratchet".toByteArray()),
+            "AES"
+        )
         sendCounter = 0
         receiveCounter = 0
-        seenNonces.clear()
+        synchronized(seenNonces) { seenNonces.clear() }
         onKeyRatchet?.invoke()
         Log.i(TAG, "Sesión ratcheted completamente")
     }
 
-    // ═══ Derivación de claves ═══
+    // ═══ Derivación de claves por mensaje ═══
 
-    private fun deriveInitialKeyMaterial(): KeyMaterial {
-        // IKM = SHA-256(localPub || peerPub)
-        val ikm = MessageDigest.getInstance("SHA-256").digest(
-            localPublicKey + peerPublicKey
-        )
-        // Salt = SHA-256("zilch-session-v1" || localNodeId || peerNodeId)
-        val salt = MessageDigest.getInstance("SHA-256").digest(
-            "zilch-session-v1".toByteArray() +
-                    localNodeId.toByteArray() + peerNodeId.toByteArray()
-        )
-
-        val prk = hmacSha256(salt, ikm)
-        val rootKeyBytes = hkdfExpand(prk, "root".toByteArray(), KEY_SIZE)
-        val sendingKeyBytes = hkdfExpand(prk, "sending".toByteArray(), KEY_SIZE)
-        val receivingKeyBytes = hkdfExpand(prk, "receiving".toByteArray(), KEY_SIZE)
-        val sendNonce = hkdfExpand(prk, "send-nonce".toByteArray(), NONCE_SIZE)
-        val receiveNonce = hkdfExpand(prk, "recv-nonce".toByteArray(), NONCE_SIZE)
-
-        return KeyMaterial(
-            rootKey = SecretKeySpec(rootKeyBytes, "AES"),
-            sendingKey = SecretKeySpec(sendingKeyBytes, "AES"),
-            receivingKey = SecretKeySpec(receivingKeyBytes, "AES"),
-            sendNonceBase = sendNonce,
-            receiveNonceBase = receiveNonce
-        )
+    private fun messageKey(label: String, counter: Long): SecretKey {
+        val keyBytes = hmacSha256(rootKey.encoded, "$label|key|$counter".toByteArray())
+        return SecretKeySpec(keyBytes, "AES")
     }
 
-    private fun deriveNewKeyMaterial(): KeyMaterial {
-        // Renovar rootKey con SHA-256(rootKey)
-        val newRoot = MessageDigest.getInstance("SHA-256").digest(
-            rootKey.encoded + sendCounter.toByteArray() + receiveCounter.toByteArray()
-        )
-        val newRootKey = SecretKeySpec(newRoot, "AES")
-
-        val prk = hmacSha256(newRoot, localPublicKey + peerPublicKey)
-        val sendingKeyBytes = hkdfExpand(prk, "sending-new".toByteArray(), KEY_SIZE)
-        val receivingKeyBytes = hkdfExpand(prk, "receiving-new".toByteArray(), KEY_SIZE)
-        val sendNonce = hkdfExpand(prk, "send-nonce-new".toByteArray(), NONCE_SIZE)
-        val receiveNonce = hkdfExpand(prk, "recv-nonce-new".toByteArray(), NONCE_SIZE)
-
-        return KeyMaterial(
-            rootKey = newRootKey,
-            sendingKey = SecretKeySpec(sendingKeyBytes, "AES"),
-            receivingKey = SecretKeySpec(receivingKeyBytes, "AES"),
-            sendNonceBase = sendNonce,
-            receiveNonceBase = receiveNonce
-        )
-    }
-
-    private fun ratchetSendingKey() {
-        // Derivar nueva sendingKey = HKDF(sendingKey, "ratchet-send", 32)
-        val newKeyBytes = hkdfExpand(sendingKey.encoded, "ratchet-send".toByteArray(), KEY_SIZE)
-        sendingKey = SecretKeySpec(newKeyBytes, "AES")
-    }
-
-    private fun ratchetReceivingKey() {
-        val newKeyBytes = hkdfExpand(receivingKey.encoded, "ratchet-recv".toByteArray(), KEY_SIZE)
-        receivingKey = SecretKeySpec(newKeyBytes, "AES")
-    }
-
-    private fun deriveNonce(base: ByteArray, counter: Long): ByteArray {
-        val counterBytes = ByteArray(8).also {
-            var c = counter
-            for (i in 7 downTo 0) {
-                it[i] = (c and 0xFF).toByte(); c = c shr 8
-            }
-        }
-        val mixed = hmacSha256(base, counterBytes)
-        return mixed.copyOf(NONCE_SIZE)
+    private fun messageNonce(label: String, counter: Long): ByteArray {
+        return hmacSha256(rootKey.encoded, "$label|nonce|$counter".toByteArray())
+            .copyOf(NONCE_SIZE)
     }
 
     private fun deriveKeyId(key: SecretKey): String {
         return MessageDigest.getInstance("SHA-256").digest(key.encoded)
             .take(4).joinToString("") { String.format("%02x", it) }
-    }
-
-    private fun Long.toByteArray(): ByteArray {
-        return ByteArray(8).also {
-            var c = this
-            for (i in 7 downTo 0) {
-                it[i] = (c and 0xFF).toByte(); c = c shr 8
-            }
-        }
     }
 
     // ═══ Utilidades HKDF ═══
@@ -356,12 +283,4 @@ class SessionKeyRatchet(
         }
         return okm.copyOf(length)
     }
-
-    data class KeyMaterial(
-        val rootKey: SecretKey,
-        val sendingKey: SecretKey,
-        val receivingKey: SecretKey,
-        val sendNonceBase: ByteArray,
-        val receiveNonceBase: ByteArray
-    )
 }

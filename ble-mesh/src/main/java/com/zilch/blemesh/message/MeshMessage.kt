@@ -62,9 +62,20 @@ data class MeshMessage(
     /** Payload cifrado (si es null, el mensaje está vacío) */
     val encryptedPayload: ByteArray? = null,
 
+    /** Nonce del Proof-of-Work anti-DDoS (ver [ProofOfWork]) */
+    val powNonce: Long = 0L,
+
     /** Firma Ed25519 del mensaje (64 bytes) */
     val signature: ByteArray? = null
 ) {
+
+    /**
+     * Challenge del PoW: liga el puzzle a este mensaje concreto.
+     */
+    fun powChallenge(): ByteArray {
+        return messageId.toByteArray(Charsets.UTF_8) +
+                java.nio.ByteBuffer.allocate(8).putLong(timestamp).array()
+    }
 
     /** El mensaje ha agotado su TTL y no debe reenviarse */
     val isExpired: Boolean
@@ -135,6 +146,9 @@ data class MeshMessage(
             // totalChunks
             val totalChunks = buffer.short.toInt() and 0xFFFF
 
+            // powNonce (8 bytes — presente si el emisor incluye PoW)
+            val powNonce = if (buffer.remaining() >= 8) buffer.long else 0L
+
             // encryptedPayload (resto del buffer)
             val remaining = if (buffer.hasRemaining()) {
                 val payload = ByteArray(buffer.remaining())
@@ -151,7 +165,8 @@ data class MeshMessage(
                 type = type,
                 chunkIndex = chunkIndex,
                 totalChunks = totalChunks,
-                encryptedPayload = remaining
+                encryptedPayload = remaining,
+                powNonce = powNonce
             )
         }
     }
@@ -174,7 +189,7 @@ data class MeshMessage(
             4 + idBytes.size +
             4 + senderBytes.size +
             4 + recipientBytes.size +
-            8 + 1 + 1 + 2 + 2
+            8 + 1 + 1 + 2 + 2 + 8
         )
 
         // messageId
@@ -196,6 +211,8 @@ data class MeshMessage(
         buffer.putShort(chunkIndex.toShort())
         // totalChunks (2 bytes)
         buffer.putShort(totalChunks.toShort())
+        // powNonce (8 bytes)
+        buffer.putLong(powNonce)
 
         return buffer.array()
     }

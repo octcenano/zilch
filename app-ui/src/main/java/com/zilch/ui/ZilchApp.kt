@@ -43,14 +43,11 @@ class ZilchApp : Application() {
         CryptoEngine.getInstance(this)
         BleMeshEngine.getInstance(this)
 
-        // Inicializar almacenamiento cifrado con la semilla de la identidad.
-        // La DB se cifra con una passphrase derivada de la semilla.
-        // Cuando la identidad se destruye, la passphrase se pierde
-        // y los datos cifrados se vuelven inútiles.
+        // Inicializar almacenamiento cifrado. La passphrase es aleatoria
+        // y persiste envuelta con el Android Keystore, independiente de
+        // la identidad efímera.
         try {
-            val crypto = CryptoEngine.getInstance(this)
-            val identity = crypto.identityManager.currentIdentity
-            EncryptedStorage.initialize(this, identity.seed)
+            EncryptedStorage.initialize(this)
             Log.i(TAG, "EncryptedStorage inicializado")
         } catch (e: Exception) {
             Log.e(TAG, "Error al inicializar EncryptedStorage: ${e.message}")

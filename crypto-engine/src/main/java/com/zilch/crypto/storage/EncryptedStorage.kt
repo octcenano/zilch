@@ -2,10 +2,15 @@ package com.zilch.crypto.storage
 
 import android.content.Context
 import android.util.Log
+import androidx.security.crypto.EncryptedSharedPreferences
+import androidx.security.crypto.MasterKey
+import com.zilch.crypto.keys.SecureMemory
 import net.sqlcipher.Cursor
 import net.sqlcipher.database.SQLiteDatabase
 import java.io.File
+import java.security.KeyStore
 import java.security.SecureRandom
+import java.util.Base64
 
 /**
  * EncryptedStorage — Almacenamiento Zero-Knowledge con SQLCipher.
@@ -15,12 +20,15 @@ import java.security.SecureRandom
  * ═══════════════════════════════════════════════════════════════════════════
  *
  * Todo el almacenamiento pasa por SQLCipher (AES-256-CBC).
- * La passphrase se deriva de la identidad efímera actual:
  *
- *   passphrase = HKDF(identity.seed, "zilch-sqlcipher-v1", 32bytes)
+ * La passphrase de la DB es aleatoria (32 bytes, SecureRandom) y se
+ * guarda envuelta con el Android Keystore (vía androidx.security) en
+ * un fichero de prefs cifrado privado de la app:
  *
- * Cuando la identidad se destruye (botón de pánico), la passphrase
- * se pierde y TODOS los datos cifrados se vuelven basura inútil.
+ *   - Sobrevive a reinicios y a la rotación de identidad efímera
+ *     (los chats persisten entre sesiones)
+ *   - Nunca toca disco sin cifrar
+ *   - El botón de pánico borra prefs + clave maestra + DB
  *
  * PROPIEDADES:
  * - Cero archivos en directorios públicos de Android
@@ -35,38 +43,43 @@ object EncryptedStorage {
     private const val TAG = "EncryptedStorage"
     private const val DB_NAME = "zilch_encrypted.db"
     private const val DB_VERSION = 1
+    private const val PASSPHRASE_PREFS = "zilch_db_key"
+    private const val PASSPHRASE_PREF_KEY = "sqlcipher_passphrase"
 
     private var database: SQLiteDatabase? = null
-    private var passphraseBytes: ByteArray? = null
 
     /**
      * Inicializa la base de datos cifrada.
      *
      * @param context Contexto Android
-     * @param identitySeed Semilla de la identidad actual (32 bytes)
-     *                     Se usa para derivar la passphrase de cifrado.
      */
-    fun initialize(context: Context, identitySeed: ByteArray) {
+    fun initialize(context: Context) {
         if (database?.isOpen == true) {
             Log.w(TAG, "DB ya inicializada")
             return
         }
 
-        // Derivar passphrase de la semilla de identidad
-        passphraseBytes = derivePassphrase(identitySeed)
+        // Passphrase aleatoria persistida, envuelta con el Android Keystore
+        val passphrase = getOrCreatePassphrase(context)
 
         val dbPath = File(context.filesDir, DB_NAME)
 
         SQLiteDatabase.loadLibs(context)
 
-        // SQLCipher 4.x: openDatabase con passphrase como String
-        val passphraseStr = String(passphraseBytes!!, Charsets.UTF_8)
+        // SQLCipher 4.x: abrir con passphrase como byte[] para poder
+        // borrarla de RAM de forma determinista (un String no se puede limpiar).
+        // La única sobrecarga con byte[] requiere hook y error handler.
         database = SQLiteDatabase.openDatabase(
             dbPath.absolutePath,
-            passphraseStr,
+            passphrase,
             null,
-            SQLiteDatabase.CREATE_IF_NECESSARY
+            SQLiteDatabase.CREATE_IF_NECESSARY,
+            null,
+            null
         )
+
+        // La librería copia la clave internamente; limpiar nuestra copia
+        SecureMemory.wipe(passphrase)
 
         database?.execSQL("PRAGMA cipher_compatibility = 4")
         database?.execSQL("PRAGMA cipher_page_size = 4096")
@@ -438,10 +451,8 @@ object EncryptedStorage {
             database?.close()
             database = null
 
-            // 2. Wipe passphrase de memoria
-            passphraseBytes?.let { SecureRandom().nextBytes(it) }
-            passphraseBytes?.fill(0)
-            passphraseBytes = null
+            // 2. Destruir passphrase persistida y clave maestra
+            destroyWrappedPassphrase(context)
 
             // 3. Sobreescribir archivos de DB
             val dbFile = File(context.filesDir, DB_NAME)
@@ -538,14 +549,42 @@ object EncryptedStorage {
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_chat_messages_timestamp ON chat_messages(timestamp_ms)")
     }
 
-    // ═══ Derivación de passphrase ══════════════════════════════════
+    // ═══ Passphrase persistente envuelta con Keystore ════════════
 
-    private fun derivePassphrase(identitySeed: ByteArray): ByteArray {
-        val mac = javax.crypto.Mac.getInstance("HmacSHA256")
-        mac.init(javax.crypto.spec.SecretKeySpec("zilch-sqlcipher-v1".toByteArray(), "HmacSHA256"))
-        val prk = mac.doFinal(identitySeed)
-        mac.init(javax.crypto.spec.SecretKeySpec(prk, "HmacSHA256"))
-        return mac.doFinal("sqlcipher-passphrase".toByteArray()).copyOf(32)
+    private fun getOrCreatePassphrase(context: Context): ByteArray {
+        val masterKey = MasterKey.Builder(context)
+            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+            .build()
+        val prefs = EncryptedSharedPreferences.create(
+            context,
+            PASSPHRASE_PREFS,
+            masterKey,
+            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+        )
+        prefs.getString(PASSPHRASE_PREF_KEY, null)?.let { stored ->
+            return Base64.getDecoder().decode(stored)
+        }
+        val passphrase = ByteArray(32).also { SecureRandom().nextBytes(it) }
+        prefs.edit()
+            .putString(PASSPHRASE_PREF_KEY, Base64.getEncoder().encodeToString(passphrase))
+            .commit()
+        return passphrase
+    }
+
+    private fun destroyWrappedPassphrase(context: Context) {
+        try {
+            context.deleteSharedPreferences(PASSPHRASE_PREFS)
+        } catch (e: Exception) {
+            Log.w(TAG, "No se pudieron borrar las prefs de clave: ${e.message}")
+        }
+        try {
+            val keyStore = KeyStore.getInstance("AndroidKeyStore")
+            keyStore.load(null)
+            keyStore.deleteEntry("_androidx_security_master_key_")
+        } catch (e: Exception) {
+            Log.w(TAG, "No se pudo borrar la clave maestra: ${e.message}")
+        }
     }
 
     // ═══ Modelos de datos ══════════════════════════════════════════

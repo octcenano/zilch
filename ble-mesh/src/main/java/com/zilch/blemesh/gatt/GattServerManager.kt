@@ -188,6 +188,12 @@ class GattServerManager(private val context: Context) {
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
             when (newState) {
                 BluetoothProfile.STATE_CONNECTED -> {
+                    // Rechazar conexiones que excedan el límite simultáneo
+                    if (_connectedClients.value >= BleConfig.MAX_CONCURRENT_CONNECTIONS) {
+                        Log.w(TAG, "Límite de conexiones alcanzado — rechazando cliente")
+                        gattServer?.cancelConnection(device)
+                        return
+                    }
                     val count = _connectedClients.value + 1
                     _connectedClients.value = count
                     onDeviceConnected?.invoke(device)
@@ -239,11 +245,23 @@ class GattServerManager(private val context: Context) {
             offset: Int,
             value: ByteArray?
         ) {
+            // Validar tamaño de la escritura antes de procesarla
+            if (value == null || value.isEmpty() ||
+                value.size > BleConfig.MAX_INCOMING_WRITE_BYTES
+            ) {
+                Log.w(TAG, "Escritura GATT rechazada (${value?.size ?: 0} bytes)")
+                if (responseNeeded) {
+                    gattServer?.sendResponse(
+                        device, requestId,
+                        BluetoothGatt.GATT_INVALID_ATTRIBUTE_LENGTH, 0, null
+                    )
+                }
+                return
+            }
+
             when (characteristic.uuid) {
                 BleConfig.MESSAGE_CHARACTERISTIC_UUID -> {
-                    value?.let { data ->
-                        onMessageReceived?.invoke(device, data)
-                    }
+                    onMessageReceived?.invoke(device, value)
                     if (responseNeeded) {
                         gattServer?.sendResponse(
                             device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null
@@ -252,9 +270,7 @@ class GattServerManager(private val context: Context) {
                 }
 
                 BleConfig.MESH_CONTROL_CHARACTERISTIC_UUID -> {
-                    value?.let { data ->
-                        onControlReceived?.invoke(device, data)
-                    }
+                    onControlReceived?.invoke(device, value)
                     if (responseNeeded) {
                         gattServer?.sendResponse(
                             device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null

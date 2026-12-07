@@ -7,6 +7,9 @@ android {
     namespace = "com.zilch.blemesh"
     compileSdk = 34
 
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
     defaultConfig {
         minSdk = 26
         targetSdk = 34

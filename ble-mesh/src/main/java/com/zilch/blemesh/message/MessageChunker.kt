@@ -119,6 +119,14 @@ object MessageChunker {
             acc + chunkData
         }
 
+        // Limitar el tamaño total para evitar agotamiento de memoria
+        // con paquetes maliciosos
+        if (result.size > BleConfig.MAX_MESSAGE_BYTES) {
+            throw com.zilch.blemesh.exception.BleMeshException.MessageCorrupted(
+                "Mensaje reensamblado demasiado grande: ${result.size} bytes"
+            )
+        }
+
         // Validar tamaño si se proporcionó
         if (expectedSize != null && result.size != expectedSize) {
             throw com.zilch.blemesh.exception.BleMeshException.MessageCorrupted(
