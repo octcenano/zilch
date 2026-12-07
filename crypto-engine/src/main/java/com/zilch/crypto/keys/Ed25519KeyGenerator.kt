@@ -194,20 +194,26 @@ object Ed25519KeyGenerator {
             // Para la clave privada, extraer la semilla de 32 bytes
             // del wrapper PKCS#8 ASN.1 si es necesario.
             val rawPrivateEncoded = privateKeyParams.encoded
-            val privateKeyBytes = if (rawPrivateEncoded.size > PRIVATE_KEY_SIZE) {
+            val privateKeyBytes = if (rawPrivateEncoded.size == SEED_SIZE) {
+                rawPrivateEncoded
+            } else {
                 rawPrivateEncoded.copyOfRange(
                     rawPrivateEncoded.size - SEED_SIZE,
                     rawPrivateEncoded.size
                 )
-            } else {
-                rawPrivateEncoded
             }
 
-            // Usar la representación ASN.1 completa para JCE
+            // BC low-level devuelve bytes crudos (32), pero el KeyFactory
+            // JCE "Ed25519" exige los envoltorios ASN.1 estándar:
+            // SPKI (44 bytes) para la pública y PKCS#8 (48) para la privada.
+            val pkcs8Header = byteArrayOf(
+                0x30, 0x2E, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70,
+                0x04, 0x22, 0x04, 0x20
+            )
             val jcePublicKey = java.security.KeyFactory.getInstance("Ed25519")
-                .generatePublic(java.security.spec.X509EncodedKeySpec(rawPublicEncoded))
+                .generatePublic(java.security.spec.X509EncodedKeySpec(asn1Header + publicKeyBytes))
             val jcePrivateKey = java.security.KeyFactory.getInstance("Ed25519")
-                .generatePrivate(java.security.spec.PKCS8EncodedKeySpec(rawPrivateEncoded))
+                .generatePrivate(java.security.spec.PKCS8EncodedKeySpec(pkcs8Header + privateKeyBytes))
 
             Log.i(TAG, "Par de claves Ed25519 derivado de semilla")
 
