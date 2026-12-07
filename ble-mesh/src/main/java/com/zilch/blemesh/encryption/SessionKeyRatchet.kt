@@ -84,10 +84,17 @@ class SessionKeyRatchet(
         // solo computable por quien posee una de las claves privadas
         val ikm = X25519Agreement.ikmFromIdentity(localSeed, peerPublicKey)
 
-        // Salt simétrico: incluye ambas claves públicas + orden canónico de ids
+        // Salt simétrico: claves públicas en orden canónico de nodeIds
+        // (ambas partes deben derivar exactamente el mismo salt)
+        val idOrderedFirst = X25519Agreement.canonicalOrder(localNodeId, peerNodeId).first
+        val (pubFirst, pubSecond) = if (localNodeId == idOrderedFirst) {
+            localPublicKey to peerPublicKey
+        } else {
+            peerPublicKey to localPublicKey
+        }
         val salt = MessageDigest.getInstance("SHA-256").digest(
             "zilch-session-v2".toByteArray() +
-                    localPublicKey + peerPublicKey
+                    pubFirst + pubSecond
         )
 
         val prk = hmacSha256(salt, ikm)

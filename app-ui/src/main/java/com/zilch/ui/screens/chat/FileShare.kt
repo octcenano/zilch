@@ -46,7 +46,7 @@ object FileSharePolicy {
         if (fileName.isBlank() || fileName.length > MAX_FILE_NAME_LENGTH) {
             throw IllegalArgumentException("Nombre de archivo inválido")
         }
-        if (fileName.contains('..') || fileName.contains('/') || fileName.contains('\\')) {
+        if (fileName.contains("..") || fileName.contains('/') || fileName.contains('\\')) {
             throw IllegalArgumentException("Nombre de archivo con rutas no permitido")
         }
         if (mimeType.lowercase() !in ALLOWED_MIME_TYPES) {
