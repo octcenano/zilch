@@ -66,12 +66,14 @@ object EncryptedStorage {
         SQLiteDatabase.loadLibs(context)
 
         // SQLCipher 4.x: abrir con passphrase como byte[] para poder
-        // borrarla de RAM de forma determinista (un String no se puede limpiar)
+        // borrarla de RAM de forma determinista (un String no se puede limpiar).
+        // La sobrecarga con byte[] requiere SQLiteDatabaseHook explícito.
         database = SQLiteDatabase.openDatabase(
             dbPath.absolutePath,
             passphrase,
             null,
-            SQLiteDatabase.CREATE_IF_NECESSARY
+            SQLiteDatabase.CREATE_IF_NECESSARY,
+            null
         )
 
         // La librería copia la clave internamente; limpiar nuestra copia
